@@ -7,6 +7,40 @@ import (
 	"testing"
 )
 
+// claude 的沙箱在 Linux 上为堵「新建」会在不存在的拒写路径上建挂载点；父目录已是只读
+// 挂载时建不出来，整个沙箱起不来、每条 Bash 都失败（迁到服务器第一档实测：ts/.dev.vars）。
+// 这类路径要从写入限制里拿掉——祖先只读已经挡住新建，不损失防护。存在的、父目录可写的
+// 不存在路径（仓库根下的 go.work 之类）照留。
+func TestWriteTargetsSkipMissingUnderProtectedAncestor(t *testing.T) {
+	root := t.TempDir()
+	ts := filepath.Join(root, "ts")
+	if err := os.MkdirAll(ts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wrangler := filepath.Join(ts, "wrangler.toml")
+	if err := os.WriteFile(wrangler, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	devVars := filepath.Join(ts, ".dev.vars")  // 不存在，祖先 ts 在清单里
+	goWork := filepath.Join(root, "go.work")   // 不存在，父目录是仓库根（可写）
+	conf := filepath.Join(root, "config.conf") // 不存在，父目录可写
+
+	got := strings.Join(writeTargets([]string{ts, wrangler, devVars, goWork, conf}), " ")
+	want := strings.Join([]string{ts, wrangler, goWork, conf}, " ")
+	if got != want {
+		t.Errorf("写入限制应为\n  %s\n得到\n  %s", want, got)
+	}
+
+	// 整份权限文件里也不能再出现它的 Edit 规则：只从 denyWrite 拿掉，实测照样失败
+	b, err := Settings(t.TempDir(), root, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := string(b); strings.Contains(s, "Edit(/"+devVars) {
+		t.Errorf("祖先只读、自己不存在的路径不该有 Edit 规则（claude 会为它建挂载点）")
+	}
+}
+
 // bwrap 拒绝在符号链接上挂载（Can't mount on symlink destination）。仓库根的
 // CLAUDE.md 是指向 AGENTS.md 的软链（仓库约定），挂载目的地必须先解析成真实
 // 路径，否则整个沙箱起不来——而沙箱是 fail-closed 的，起不来整档都不跑。
