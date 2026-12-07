@@ -42,10 +42,11 @@ func Settings(home, root string, danger bool) ([]byte, error) {
 			readRules = append(readRules, "Read("+rulePath(p)+")")
 		}
 	}
-	protected, err := ProtectedPaths(home, root)
+	all, err := ProtectedPaths(home, root)
 	if err != nil {
 		return nil, fmt.Errorf("列仓库根以生成拒写清单: %w", err)
 	}
+	protected := writeTargets(all)
 	// Write/Edit 是 CLI 自己执行的，不经沙箱，sandbox.filesystem 管不到它们，只认 Edit(...)
 	// 规则（2026-10-20 实测：denyWrite 里的 go/、prompts/，Write 照样写进）。default 模式下
 	// 只有 allow 里的路径免审批，别处的编辑都要审批、无人值守当场拒；protected 再显式拒
@@ -108,6 +109,45 @@ func Settings(home, root string, danger bool) ([]byte, error) {
 		},
 	}
 	return json.MarshalIndent(cfg, "", "  ")
+}
+
+// writeTargets 拒写清单里真正要交给 claude 沙箱的那些：去掉「不存在、且某个祖先已在
+// 清单里」的路径。
+//
+// claude 把 Edit 拒绝规则与 denyWrite 一起转成沙箱的写入限制；Linux 上为了堵住「新建」，
+// 它会在不存在的路径上先建一个挂载点再盖上去。父目录已经是只读挂载时挂载点建不出来，
+// 整个沙箱起不来，每一条 Bash 都失败（bwrap: Can't create file …/ts/.dev.vars: Read-only
+// file system）——2026-12-07 迁到 Linux 服务器第一档就是这样，模型只剩 Read/Write 硬撑。
+// 只从 sandbox.filesystem 里拿掉不够（实测照样失败），Edit 规则也得一起拿掉。
+//
+// 不损失防护：祖先只读已经挡住在它下面新建任何东西（Edit(祖先/**) 管工具层，沙箱的只读
+// 挂载管 Bash）；macOS 的 subpath 规则本来就覆盖子路径。父目录可写的（仓库根下还没建
+// 出来的 go.work、.mcp.json…）照留——实测挂载点不会留在宿主机上。读限制不在这里：
+// 不存在的路径 claude 直接跳过，没有这个问题。每档开跑前重新生成，文件之后建出来了
+// 下一档自然会列进去。
+func writeTargets(protected []string) []string {
+	set := make(map[string]bool, len(protected))
+	for _, p := range protected {
+		set[p] = true
+	}
+	var out []string
+	for _, p := range protected {
+		if _, err := os.Lstat(p); os.IsNotExist(err) && underAny(p, set) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// underAny p 的某个祖先（不含自己）在 set 里。
+func underAny(p string, set map[string]bool) bool {
+	for a := filepath.Dir(p); a != filepath.Dir(a); a = filepath.Dir(a) {
+		if set[a] {
+			return true
+		}
+	}
+	return false
 }
 
 // DangerSettings 是危险模式（DANGER=1）的权限文件：**不设任何限制**。
