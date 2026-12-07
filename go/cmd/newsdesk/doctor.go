@@ -266,9 +266,16 @@ func checkSandbox(ctx context.Context, d *doc, root string, cfg *config.Config) 
 		probe := "test -r %q && echo READABLE || echo BLOCKED"
 		if fi.IsDir() {
 			probe = `[ -z "$(ls -A %q 2>/dev/null)" ] && echo BLOCKED || echo READABLE`
+		} else {
+			// 文件也不能只探 test -r：bwrap 把文件换成只读绑定的 /dev/null，
+			// mode 位照样可读（test -r 恒真），实际打开即被拒。先看路径是不是
+			// 已经被换成字符设备（遮蔽成功 → BLOCKED），否则退回 test -r——
+			// 遮蔽失败（路径还是原文件）而原文件可读时才判 READABLE。seatbelt
+			// 拒读时两步都失败 → BLOCKED，macOS 语义不变。
+			probe = `[ -c %q ] && echo BLOCKED || { test -r %q && echo READABLE || echo BLOCKED; }`
 		}
 		argv := append(append([]string{}, wrap...), "/bin/sh", "-c",
-			fmt.Sprintf(probe, p))
+			fmt.Sprintf(probe, p, p))
 		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		out, _ := exec.CommandContext(cctx, argv[0], argv[1:]...).CombinedOutput()
 		cancel()
