@@ -64,27 +64,43 @@ func Wrapper(home, root, engine string) ([]string, error) {
 			return nil, fmt.Errorf("找不到 bwrap（bubblewrap）。分析层要处理外部不可信" +
 				"文本，没有沙箱等于无防护，拒绝运行。请先安装：apt install bubblewrap")
 		}
-		argv := []string{"bwrap", "--dev-bind", "/", "/", "--die-with-parent"}
-		for _, p := range deny {
-			if exists(p) {
-				argv = append(argv, "--tmpfs", p)
-			}
-		}
-		for _, p := range files {
-			if exists(p) {
-				argv = append(argv, "--ro-bind", "/dev/null", p)
-			}
-		}
-		for _, p := range ro {
-			if exists(p) {
-				argv = append(argv, "--ro-bind", p, p)
-			}
-		}
-		return append(argv, "--"), nil
+		return append(bwrapArgs(deny, files, ro), "--"), nil
 
 	default:
 		return nil, fmt.Errorf("不支持的平台 %s：没有可用沙箱，拒绝运行", runtime.GOOS)
 	}
+}
+
+// bwrapArgs 拼 bubblewrap 的挂载参数。
+//
+// bwrap 拒绝在符号链接上挂载（Can't mount on symlink destination）：仓库根的
+// CLAUDE.md 是指向 AGENTS.md 的软链（仓库约定，两者内容一致），直接挂会整个
+// 沙箱起不来。所以挂载目的地先解析成真实路径——挂住的就是软链的落点，写它
+// 和写软链是同一个 inode，防护不因解析而松动。
+func bwrapArgs(deny, files, ro []string) []string {
+	real := func(p string) string {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return r
+		}
+		return p
+	}
+	argv := []string{"bwrap", "--dev-bind", "/", "/", "--die-with-parent"}
+	for _, p := range deny {
+		if exists(p) {
+			argv = append(argv, "--tmpfs", real(p))
+		}
+	}
+	for _, p := range files {
+		if exists(p) {
+			argv = append(argv, "--ro-bind", "/dev/null", real(p))
+		}
+	}
+	for _, p := range ro {
+		if exists(p) {
+			argv = append(argv, "--ro-bind", real(p), real(p))
+		}
+	}
+	return argv
 }
 
 func exists(p string) bool { _, err := os.Stat(p); return err == nil }
