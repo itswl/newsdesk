@@ -107,11 +107,14 @@ func Run(ctx context.Context, o Options) (Result, error) {
 	return res, nil
 }
 
-// backupKeep state/ 里的机器渲染文件不进备份：沙箱 profile 与权限文件按本机路径
-// 渲染，换机器必须重新生成，带过去反而是错的（AGENTS.md「恢复」一节）；pid 是
-// 本机进程号，恢复到别的机器上会指错对象。其余（schedule.json、health.json、
-// publish/ 账本、fetched-*.ok）都进——schedule.json 不备份的话，换机器当天所有
-// 任务会被当成没跑过而全部重跑，白烧一整个用量窗口。
+// backupKeep state/ 只备份恢复要用的几样，**白名单**：schedule.json（不带上的话换机器
+// 当天所有任务会被当成没跑过而全部重跑，白烧一整个用量窗口）、health.json、publish/
+// 账本、fetched-*.ok。
+//
+// 不用黑名单：state/ 是谁都会顺手往里放东西的地方。2026-12-07 迁移时改配置前顺手把
+// config.conf 备份进了 state/，按当时「除机器渲染文件外全传」的规则，下一次发布就会把
+// 凭据传进备份桶（那份及时删了）。沙箱 profile、权限文件按本机路径渲染，换机器必须重新
+// 生成；pid 是本机进程号——这些本来就不该带，白名单天然不带。
 //
 // ⚠️ 这份清单曾在一次重构里把 state 整个丢掉（桶里只剩旧文件），恢复的承诺
 // 静默失效了几个月——2026-12-07 迁移时才被发现。改备份范围时对一下 AGENTS.md。
@@ -119,13 +122,19 @@ func backupKeep(sub string) func(string) bool {
 	if sub != "state" {
 		return nil
 	}
-	excl := map[string]bool{
-		"sandbox.sb":                 true,
-		"agent-settings.json":        true,
-		"agent-settings-danger.json": true,
-		"scheduler.pid":              true,
+	return func(rel string) bool {
+		rel = filepath.ToSlash(rel)
+		base := filepath.Base(rel)
+		switch {
+		case rel == "schedule.json", rel == "health.json":
+			return true
+		case strings.HasPrefix(rel, "publish/"):
+			return true
+		case !strings.Contains(rel, "/") && strings.HasPrefix(base, "fetched-") && strings.HasSuffix(base, ".ok"):
+			return true
+		}
+		return false
 	}
-	return func(rel string) bool { return !excl[filepath.Base(rel)] }
 }
 
 func dryTag(dry bool) string {
