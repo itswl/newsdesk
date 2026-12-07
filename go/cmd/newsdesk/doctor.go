@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -56,6 +58,7 @@ func cmdDoctor(ctx context.Context, args []string) error {
 			ss = append(ss, t.At+" "+t.Key)
 		}
 		d.ok("%s", strings.Join(ss, " | "))
+		d.note("按 %s 时间解释，与机器时区无关（现在 %s）", task.Zone, time.Now().Format("01-02 15:04 MST"))
 		d.note("相邻间隔 %v 小时，用量窗口 %.0fh", roundAll(task.Gaps()), task.UsageWindowHours)
 	}
 
@@ -153,8 +156,22 @@ func checkEngine(d *doc, kind string, cfg *config.Config, isPrimary bool) {
 			d.bad("%s引擎 %s：命令不在 PATH 里", role, kind)
 			return
 		}
+		via := ""
+		if kind == "claude" {
+			if !claudeSandboxDeps(d, role, kind) {
+				return
+			}
+			// 走网关的 claude：端点与令牌必须成对，否则 CLI 拿着空令牌去打网关
+			if base := cfg.Get("CLAUDE_BASE_URL", ""); base != "" {
+				if err := cfg.Require("CLAUDE_AUTH_TOKEN"); err != nil {
+					d.bad("%s引擎 claude 配了 CLAUDE_BASE_URL：%v", role, err)
+					return
+				}
+				via = " @ " + hostOf(base)
+			}
+		}
 		model := cfg.Get(map[string]string{"claude": "CLAUDE_MODEL", "codex": "CODEX_MODEL"}[kind], "")
-		d.ok("%s引擎 %s（%s）模型 %s", role, kind, p, model)
+		d.ok("%s引擎 %s（%s）模型 %s%s", role, kind, p, model, via)
 	case "api":
 		if err := cfg.Require("FALLBACK_BASE_URL", "FALLBACK_AUTH_TOKEN", "FALLBACK_MODEL"); err != nil {
 			d.bad("%s引擎 api：%v", role, err)
@@ -164,10 +181,40 @@ func checkEngine(d *doc, kind string, cfg *config.Config, isPrimary bool) {
 			d.bad("%s引擎 api 仍要用 claude CLI，但它不在 PATH 里", role)
 			return
 		}
+		if !claudeSandboxDeps(d, role, kind) {
+			return
+		}
 		d.ok("%s引擎 api → %s（%s）", role, cfg.Get("FALLBACK_BASE_URL", ""), cfg.Get("FALLBACK_MODEL", ""))
 	default:
 		d.bad("%s引擎 %q 无法识别（可选 claude | codex | api）", role, kind)
 	}
+}
+
+// hostOf 只取主机名：端点里可能带路径或 user:pass@，全量打出来就是把凭据印进输出。
+func hostOf(raw string) string {
+	if u, err := url.Parse(raw); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return "（端点格式认不出）"
+}
+
+// claudeSandboxDeps claude CLI 自己的沙箱在 Linux 上要 bubblewrap 与 socat。
+//
+// 这一层不是我们渲染的 bwrap（下面 checkSandbox 实测的那层），doctor 原先看不到它：
+// 2026-12-07 迁到 Linux 服务器，doctor 全绿，第一档 trending 主引擎与兜底却都报
+// 「socat not installed」、按 failIfUnavailable 拒绝启动。缺依赖就是整档不跑。
+func claudeSandboxDeps(d *doc, role, kind string) bool {
+	if runtime.GOOS != "linux" {
+		return true
+	}
+	for _, dep := range []string{"bwrap", "socat"} {
+		if _, err := exec.LookPath(dep); err != nil {
+			d.bad("%s引擎 %s：claude CLI 的沙箱在 Linux 上要 %s，没装会整档拒绝启动"+
+				"（apt install bubblewrap socat）", role, kind, dep)
+			return false
+		}
+	}
+	return true
 }
 
 // checkSandbox 逐条实测，不看配置写没写。

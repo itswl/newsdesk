@@ -23,6 +23,17 @@ import (
 	"github.com/itswl/newsdesk/internal/translate"
 )
 
+// 进程一起来就把自己的钟钉在时间表的时区上（task.Zone），先于任何子命令：
+// 调度、日期目录、status、建站都按它算，与机器时区无关。schedule -d 转后台时
+// 重新执行本程序，同样经过这里；子进程经 TZ 继承。放在 init 里而不是 main 的
+// 分发前面，是为了不漏掉任何一个入口。
+func init() {
+	if err := task.UseZone(); err != nil {
+		fmt.Fprintln(os.Stderr, "错误:", err)
+		os.Exit(1)
+	}
+}
+
 func pickTask(args []string) (task.Task, []string, error) {
 	if len(args) == 0 {
 		return task.Task{}, nil, fmt.Errorf("要指定任务：%s", strings.Join(task.Keys(), " | "))
@@ -311,12 +322,14 @@ func cmdStatus(ctx context.Context, args []string) error {
 		}
 		fmt.Printf("  %s %-9s %s  %s%s\n", mark, t.Key, t.At, note, trail)
 		// 这一档花了多少。日志会滚，状态文件里这份才能随时回答「这档多贵」。
-		// 成本只在 claude 引擎下打：那是 CLI 按 Anthropic 价目估的，第三方网关对不上任何账单。
+		// 成本只在走订阅的 claude 下打：那是 CLI 按 Anthropic 价目估的，第三方网关（api，
+		// 以及配了 CLAUDE_BASE_URL 的 claude）对不上任何账单。
 		// 翻译单列：它每天都走兜底账号，和分析用的引擎无关。
 		if ts.Date == today && (ts.Usage != nil || ts.Translate != nil) {
 			var parts []string
 			if ts.Usage != nil {
-				parts = append(parts, ts.Usage.Brief(ts.Engine == string(engine.Claude)))
+				subscribed := ts.Engine == string(engine.Claude) && !engine.ViaGateway(cfg, engine.Claude)
+				parts = append(parts, ts.Usage.Brief(subscribed))
 			}
 			if ts.Translate != nil {
 				parts = append(parts, "翻译 入 "+kilo(ts.Translate.Input)+" / 出 "+kilo(ts.Translate.Output))
