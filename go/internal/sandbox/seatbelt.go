@@ -85,33 +85,25 @@ func bwrapArgs(deny, files, ro []string) []string {
 		return p
 	}
 	argv := []string{"bwrap", "--dev-bind", "/", "/", "--die-with-parent"}
+	// 顺序有讲究：挂载按顺序生效、后绑的赢。deny 先遮蔽，ro 把被遮蔽的目录
+	// （go/、prompts/）恢复成「可读不可写」，files 的 /dev/null 遮蔽**最后**落
+	// ——凭据文件的遮蔽必须盖过 ro 对同路径、乃至对其父目录的重绑，否则
+	// ts/wrangler.toml 会被 ts/ 的只读重绑整个带回来（实测露出真实内容）。
+	// seatbelt 是 deny 优先、没有顺序问题，这套只属于 bwrap。
 	for _, p := range deny {
 		if exists(p) {
 			argv = append(argv, "--tmpfs", real(p))
 		}
 	}
-	for _, p := range files {
-		if exists(p) {
-			argv = append(argv, "--ro-bind", "/dev/null", real(p))
-		}
-	}
-	// ro 的用途是把被 tmpfs 遮蔽的目录恢复成「可读不可写」。但挂载按顺序生效，
-	// 后面的绑定会盖掉前面的：config.conf 这类凭据文件既在 files（要 /dev/null
-	// 遮蔽）又在 ro（ProtectedPaths 列了仓库根所有条目），不跳过的话 ro 会把
-	// 真实内容重新绑回去——遮蔽形同虚设。seatbelt 是 deny 优先，没这个坑。
-	masked := map[string]bool{}
-	for _, p := range files {
-		if exists(p) {
-			masked[real(p)] = true
-		}
-	}
 	for _, p := range ro {
 		if exists(p) {
 			rp := real(p)
-			if masked[rp] {
-				continue
-			}
 			argv = append(argv, "--ro-bind", rp, rp)
+		}
+	}
+	for _, p := range files {
+		if exists(p) {
+			argv = append(argv, "--ro-bind", "/dev/null", real(p))
 		}
 	}
 	return argv
