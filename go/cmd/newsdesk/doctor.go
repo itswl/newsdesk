@@ -250,14 +250,25 @@ func checkSandbox(ctx context.Context, d *doc, root string, cfg *config.Config) 
 	}
 
 	// 布尔探针：只看权限位，不读任何内容
+	//
+	// ⚠️ 目录不能探 test -r：bwrap 用空 tmpfs 遮蔽目录，遮住之后目录本身照样
+	// 可读（test -r 恒真），里面却是空的。目录探「还有没有条目」——seatbelt
+	// 拒读时 ls 直接失败、输出为空 → 判 BLOCKED；tmpfs 遮蔽时列出的是空目录 →
+	// 同样 BLOCKED。两个平台的拒法都判得对。副作用：宿主机上原本就空的目录
+	// 探不出漏（空目录本来就没有条目可读），可接受的盲区。
 	var leaked []string
 	for _, p := range engineDeny {
 		p = strings.TrimSuffix(p, "/")
-		if _, err := os.Stat(p); err != nil {
+		fi, err := os.Stat(p)
+		if err != nil {
 			continue // 本机没有这个路径，不算漏
 		}
+		probe := "test -r %q && echo READABLE || echo BLOCKED"
+		if fi.IsDir() {
+			probe = `[ -z "$(ls -A %q 2>/dev/null)" ] && echo BLOCKED || echo READABLE`
+		}
 		argv := append(append([]string{}, wrap...), "/bin/sh", "-c",
-			fmt.Sprintf("test -r %q && echo READABLE || echo BLOCKED", p))
+			fmt.Sprintf(probe, p))
 		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		out, _ := exec.CommandContext(cctx, argv[0], argv[1:]...).CombinedOutput()
 		cancel()
