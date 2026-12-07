@@ -61,9 +61,15 @@ func TestBwrapResolvesSymlinkDestinations(t *testing.T) {
 	if !strings.Contains(argv, "--ro-bind "+realGo+" "+realGo) {
 		t.Errorf("只读目录应绑定真实路径：%s", argv)
 	}
-	// 被遮蔽的凭据文件不许被只读清单重新绑回去——挂载按顺序生效，后绑的赢，
-	// 重新绑定等于把遮蔽撤掉（Linux 上实测会露出真实内容）
-	if strings.Contains(argv, "--ro-bind "+realConf+" "+realConf) {
-		t.Errorf("被 /dev/null 遮蔽的文件不能被只读清单重新放出来：%s", argv)
+	// 挂载按顺序生效、后绑的赢：凭据文件的 /dev/null 遮蔽必须落在只读重绑
+	// **之后**——ro 会重绑同路径（ProtectedPaths 列了仓库根全部条目），甚至
+	// 重绑它的父目录（ts/wrangler.toml 被 ts/ 带回来），遮蔽必须最后落
+	maskIdx := strings.LastIndex(argv, "--ro-bind /dev/null "+realConf)
+	rebindIdx := strings.LastIndex(argv, "--ro-bind "+realConf+" "+realConf)
+	if maskIdx == -1 {
+		t.Fatalf("凭据文件应被 /dev/null 遮蔽：%s", argv)
+	}
+	if rebindIdx != -1 && rebindIdx > maskIdx {
+		t.Errorf("只读重绑不能落在遮蔽之后（后绑的赢，会露出真实内容）：%s", argv)
 	}
 }
