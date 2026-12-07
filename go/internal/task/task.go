@@ -6,9 +6,34 @@ package task
 
 import (
 	"fmt"
+	"os"
 	"sort"
 	"time"
+	_ "time/tzdata" // 时区库编进二进制，不依赖机器装没装 tzdata
 )
+
+// Zone 时间表的时刻按这个时区解释——还有一切按「今天」算的东西：日期目录、
+// 补跑截止点、页面上的「计划 16:40」、日志时刻。**与机器时区无关。**
+//
+// 2026-12-07 流水线从北京的 Mac 迁到美国 Phoenix 的服务器，机器钟改成了当地时间。
+// 第一版跟着机器钟把时间表换算成 Phoenix 时刻：执行时刻对了，日期却跟着机器走——
+// ai（Phoenix 15:30 = 北京次日 06:30）与 douban 落进前一天的日期目录，迁移当天那两份
+// 会被同名覆盖，往后页面日期比北京晚一天，tab 上还写着「计划 01:40」。读者在北京、
+// 各源按北京日翻新，所以程序自己的钟钉在北京，机器在哪个时区都不影响。
+const Zone = "Asia/Shanghai"
+
+// UseZone 进程启动时调用：把 time.Local 与子进程的 TZ 都设成 Zone。
+//
+// 子进程也要设：模型在沙箱里跑 date 看到的「今天」得和报告日期一致。
+// 加载失败就让调用方拒绝启动——时区错了所有档会整体平移，而且看起来一切正常。
+func UseZone() error {
+	loc, err := time.LoadLocation(Zone)
+	if err != nil {
+		return fmt.Errorf("加载时区 %s: %w", Zone, err)
+	}
+	time.Local = loc
+	return os.Setenv("TZ", Zone)
+}
 
 type Task struct {
 	Key   string   // ai / trending / momoyu / douban
@@ -16,20 +41,20 @@ type Task struct {
 	Files []string // reports/<日期>/ 下的候选文件名（glob），取最新的那个
 }
 
-// ⚠️ 相邻两档间隔不小于 5 小时 5 分是有意的（本表最宽 8 小时 45 分，更宽安全）：
-// 订阅的用量限额按 5 小时滚动窗口重置，隔满一个窗口才不互抢额度，多出的 5 分钟
-// 防止卡边界。约束是**不小于**一个窗口——比 5 小时窄会共用窗口。
+// ⚠️ 相邻两档间隔 5 小时 5 分是有意的：订阅的用量限额按 5 小时滚动窗口重置，
+// 隔满一个窗口才不互抢额度，多出的 5 分钟防止卡边界。
+// 约束是**不小于**一个窗口——比 5 小时窄会共用窗口，比它宽是安全的。
 // 改时间表后 Validate() 会核对，不自洽就拒绝启动。
 //
-// 时刻是**机器本地时间**（2026-12-07 起跑在美国 Phoenix，UTC-7 无夏令时），换算到
-// 北京是 06:30 / 11:35 / 16:40 / 21:45——按「北京时刻不变」换算的，不要重新锚定到
-// 机器的钟上：各源（热榜、豆瓣、GitHub trending）按北京日的节奏翻新，Trending
-// 单次触发对齐 24 小时增量的性质也跟着北京时刻走。
+// 16:40 与 21:45 由历史产出时刻定的，不要轻易改：16:40 单次触发让 Trending
+// 的增量窗口天然对齐 24 小时，基线就是昨天同一时刻的快照。
+//
+// 时刻是 Zone（北京）时间，不是机器钟，见上面 Zone 的说明。
 var All = []Task{
-	{Key: "ai", At: "15:30", Files: []string{"ai-news.md"}},
-	{Key: "douban", At: "20:35", Files: []string{"douban.md"}},
-	{Key: "trending", At: "01:40", Files: []string{"github-trending.md", "github-trending_draft*.md"}},
-	{Key: "momoyu", At: "06:45", Files: []string{"momoyu.md"}},
+	{Key: "ai", At: "06:30", Files: []string{"ai-news.md"}},
+	{Key: "douban", At: "11:35", Files: []string{"douban.md"}},
+	{Key: "trending", At: "16:40", Files: []string{"github-trending.md", "github-trending_draft*.md"}},
+	{Key: "momoyu", At: "21:45", Files: []string{"momoyu.md"}},
 }
 
 const (

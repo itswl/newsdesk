@@ -17,17 +17,17 @@ func at(s string) time.Time {
 	return t
 }
 
-var trending, _ = task.Find("trending") // 01:40，下一档 06:45
+var trending, _ = task.Find("trending") // 16:40，下一档 21:45
 
 func TestDecideNotYetDue(t *testing.T) {
-	d := Decide(trending, at("2026-09-17 01:39"), TaskState{})
+	d := Decide(trending, at("2026-09-17 16:39"), TaskState{})
 	if d.Action != ActWait {
 		t.Fatalf("到点前应等待，得到 %s（%s）", d.Action, d.Reason)
 	}
 }
 
 func TestDecideOnTime(t *testing.T) {
-	d := Decide(trending, at("2026-09-17 01:40"), TaskState{})
+	d := Decide(trending, at("2026-09-17 16:40"), TaskState{})
 	if d.Action != ActRun {
 		t.Fatalf("到点应运行，得到 %s", d.Action)
 	}
@@ -35,7 +35,7 @@ func TestDecideOnTime(t *testing.T) {
 
 // 合盖睡过一整档，唤醒后必须补上——这是整个调度器存在的理由。
 func TestDecideCatchupAfterSleep(t *testing.T) {
-	d := Decide(trending, at("2026-09-17 04:00"), TaskState{})
+	d := Decide(trending, at("2026-09-17 19:30"), TaskState{})
 	if d.Action != ActRun {
 		t.Fatalf("睡过头后应补跑，得到 %s（%s）", d.Action, d.Reason)
 	}
@@ -44,13 +44,13 @@ func TestDecideCatchupAfterSleep(t *testing.T) {
 	}
 }
 
-// 补跑不能越过下一档：下一档 06:45 减 30 分钟 = 06:15 之后就不补了，
+// 补跑不能越过下一档：21:45 减 30 分钟 = 21:15 之后就不补了，
 // 否则两个任务挤进同一个用量窗口。
 func TestDecideCatchupDeadline(t *testing.T) {
-	if d := Decide(trending, at("2026-09-17 06:14"), TaskState{}); d.Action != ActRun {
+	if d := Decide(trending, at("2026-09-17 21:14"), TaskState{}); d.Action != ActRun {
 		t.Fatalf("截止点前应仍可补跑，得到 %s", d.Action)
 	}
-	d := Decide(trending, at("2026-09-17 06:20"), TaskState{})
+	d := Decide(trending, at("2026-09-17 21:20"), TaskState{})
 	if d.Action != ActMiss {
 		t.Fatalf("越过截止点应判错过，得到 %s（%s）", d.Action, d.Reason)
 	}
@@ -58,8 +58,8 @@ func TestDecideCatchupDeadline(t *testing.T) {
 
 // 当天最后一档的下一档是次日第一档，算错会让它的补跑窗口变成负数、永远立刻超时。
 func TestDecideLastSlotWrapsToNextDay(t *testing.T) {
-	douban, _ := task.Find("douban") // 20:35，当天最后一档，下一档是次日 01:40
-	if d := Decide(douban, at("2026-09-17 23:59"), TaskState{}); d.Action != ActRun {
+	momoyu, _ := task.Find("momoyu") // 21:45，下一档是次日 06:30
+	if d := Decide(momoyu, at("2026-09-17 23:59"), TaskState{}); d.Action != ActRun {
 		t.Fatalf("当天最后一档在午夜前应仍可补跑，得到 %s（%s）", d.Action, d.Reason)
 	}
 }
@@ -72,14 +72,14 @@ func TestDecideAlreadyDone(t *testing.T) {
 }
 
 func TestDecideYesterdayDoneDoesNotBlockToday(t *testing.T) {
-	d := Decide(trending, at("2026-09-17 02:45"), TaskState{Date: "2026-09-16", Status: "ok"})
+	d := Decide(trending, at("2026-09-17 16:45"), TaskState{Date: "2026-09-16", Status: "ok"})
 	if d.Action != ActRun {
 		t.Fatalf("昨天的成功记录不该挡住今天，得到 %s", d.Action)
 	}
 }
 
 func TestDecideRetryBackoff(t *testing.T) {
-	last := at("2026-09-17 02:45")
+	last := at("2026-09-17 16:45")
 	st := TaskState{Date: "2026-09-17", Status: "failed", Attempts: 1, LastAttempt: last.Unix()}
 	if d := Decide(trending, last.Add(time.Minute), st); d.Action != ActWait {
 		t.Fatalf("退避期内不该立刻重试，得到 %s", d.Action)
@@ -135,7 +135,7 @@ func TestAfterRunAccumulatesAttempts(t *testing.T) {
 // 断网里，21:59 当天放弃，网 22:07 就回来了。
 func TestOfflineFailureDoesNotUseUpRetries(t *testing.T) {
 	down := errors.New("采集失败: momoyu 连不上：dial tcp: lookup example.invalid: no such host")
-	now := at("2026-09-17 02:40")
+	now := at("2026-09-17 16:40")
 	st := TaskState{}
 	for i := 0; i < maxAttempts+2; i++ {
 		if d := Decide(trending, now, st); d.Action != ActRun {

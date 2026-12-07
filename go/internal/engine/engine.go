@@ -85,29 +85,16 @@ func claudeArgs(kind Kind, cfg *config.Config, settings, prompt string, danger b
 func (r *Runner) Run(ctx context.Context, kind Kind, prompt string) (Usage, error) {
 	danger := r.Cfg.Danger()
 	switch kind {
-	case Claude:
+	case Claude, API:
+		env, err := claudeEnv(r.Cfg, kind)
+		if err != nil {
+			return Usage{}, err
+		}
 		settings, err := sandbox.WriteSettings(r.Home, r.Root, danger)
 		if err != nil {
 			return Usage{}, fmt.Errorf("渲染权限文件: %w", err)
 		}
-		return r.execStream(ctx, nil, claudeArgs(Claude, r.Cfg, settings, prompt, danger)...)
-
-	case API:
-		if err := r.Cfg.Require("FALLBACK_BASE_URL", "FALLBACK_AUTH_TOKEN", "FALLBACK_MODEL"); err != nil {
-			return Usage{}, err
-		}
-		settings, err := sandbox.WriteSettings(r.Home, r.Root, danger)
-		if err != nil {
-			return Usage{}, err
-		}
-		// 端点地址归一化：claude 自己会拼 /v1/messages，配置里若带了 /v1
-		// 就会变成 /v1/v1/messages（实测 404）。
-		base := strings.TrimSuffix(strings.TrimRight(r.Cfg.Get("FALLBACK_BASE_URL", ""), "/"), "/v1")
-		env := []string{
-			"ANTHROPIC_BASE_URL=" + base,
-			"ANTHROPIC_AUTH_TOKEN=" + r.Cfg.Get("FALLBACK_AUTH_TOKEN", ""),
-		}
-		return r.execStream(ctx, env, claudeArgs(API, r.Cfg, settings, prompt, danger)...)
+		return r.execStream(ctx, env, claudeArgs(kind, r.Cfg, settings, prompt, danger)...)
 
 	case Codex:
 		if danger {
@@ -131,6 +118,53 @@ func (r *Runner) Run(ctx context.Context, kind Kind, prompt string) (Usage, erro
 	default:
 		return Usage{}, fmt.Errorf("未知引擎 %q（可选 claude | codex | api）", kind)
 	}
+}
+
+// claudeEnv 两种走 claude CLI 的引擎要注入的环境；走订阅登录态时返回 nil。
+//
+// claude 也能走网关（CLAUDE_BASE_URL + CLAUDE_AUTH_TOKEN）。claudeArgs 带着
+// --setting-sources ""，不读 ~/.claude/settings.json——为的是不继承交互式会话的 env、
+// 技能与插件（输入多约 65%），代价是写在那份文件 env 块里的网关认证也一起读不到。
+// 2026-12-07 迁到服务器，那台机器的 claude 正是这么配的 magpie 网关：第一档报
+// 「Not logged in」，整档掉到兜底。所以端点与令牌由 config.conf 显式给，和 api 同一种注入法；
+// childEnv 照旧剔掉继承来的 ANTHROPIC_*，只留这里加回去的。
+func claudeEnv(cfg *config.Config, kind Kind) ([]string, error) {
+	switch kind {
+	case Claude:
+		base := cfg.Get("CLAUDE_BASE_URL", "")
+		if base == "" {
+			return nil, nil
+		}
+		if err := cfg.Require("CLAUDE_AUTH_TOKEN"); err != nil {
+			return nil, err
+		}
+		return gatewayEnv(base, cfg.Get("CLAUDE_AUTH_TOKEN", "")), nil
+	case API:
+		if err := cfg.Require("FALLBACK_BASE_URL", "FALLBACK_AUTH_TOKEN", "FALLBACK_MODEL"); err != nil {
+			return nil, err
+		}
+		return gatewayEnv(cfg.Get("FALLBACK_BASE_URL", ""), cfg.Get("FALLBACK_AUTH_TOKEN", "")), nil
+	}
+	return nil, nil
+}
+
+// gatewayEnv 端点地址归一化：claude 自己会拼 /v1/messages，配置里若带了 /v1
+// 就会变成 /v1/v1/messages（实测 404）。
+func gatewayEnv(base, token string) []string {
+	base = strings.TrimSuffix(strings.TrimRight(base, "/"), "/v1")
+	return []string{"ANTHROPIC_BASE_URL=" + base, "ANTHROPIC_AUTH_TOKEN=" + token}
+}
+
+// ViaGateway 这个引擎是不是走第三方端点。走的话 CLI 按 Anthropic 价目估的成本
+// 对不上任何账单，status 就不打成本。
+func ViaGateway(cfg *config.Config, kind Kind) bool {
+	switch kind {
+	case API:
+		return true
+	case Claude:
+		return cfg.Get("CLAUDE_BASE_URL", "") != ""
+	}
+	return false
 }
 
 // lockedWriter 把写入串起来。
@@ -322,7 +356,13 @@ func Model(cfg *config.Config, kind Kind) string {
 func Describe(cfg *config.Config, kind Kind) string {
 	m := Model(cfg, kind)
 	switch kind {
-	case Claude, Codex:
+	case Claude:
+		// 走网关的 claude 同样要报端点：订阅与网关产出可以完全不同
+		if base := cfg.Get("CLAUDE_BASE_URL", ""); base != "" {
+			return fmt.Sprintf("claude / %s @ %s", m, host(base))
+		}
+		return fmt.Sprintf("claude / %s", m)
+	case Codex:
 		return fmt.Sprintf("%s / %s", kind, m)
 	case API:
 		base := cfg.Get("FALLBACK_BASE_URL", "")

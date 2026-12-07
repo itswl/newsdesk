@@ -342,7 +342,7 @@ func TestBadDangerValueKeepsGuards(t *testing.T) {
 func TestReconcileDoesNotInheritDangerAcrossDays(t *testing.T) {
 	root := t.TempDir()
 	l := loopAt(t, root)
-	now := time.Date(2026, 10, 17, 16, 30, 0, 0, time.Local)
+	now := time.Date(2026, 10, 17, 12, 0, 0, 0, time.Local)
 	day := now.Format("2006-01-02")
 	tk := task.All[0]
 

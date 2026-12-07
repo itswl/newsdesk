@@ -99,6 +99,38 @@ func TestDescribeNamesEngineAndModel(t *testing.T) {
 	}
 }
 
+// claude 走网关是显式开关：分析层带着 --setting-sources ""，读不到 ~/.claude/settings.json
+// 里的网关认证（迁到服务器那天第一档就因此报 Not logged in），所以由 config.conf 给、和 api
+// 同一种注入法。没配就什么都不注入——订阅那次不能被改道；配了端点没配令牌要拒绝。
+func TestClaudeGatewayIsOptInAndPaired(t *testing.T) {
+	plain := cfgOf(t, "ENGINE=claude\n")
+	if env, err := claudeEnv(plain, Claude); err != nil || env != nil {
+		t.Fatalf("没配网关时不该注入任何东西：%v %v", env, err)
+	}
+	if ViaGateway(plain, Claude) {
+		t.Error("没配网关的 claude 是订阅，status 要打成本")
+	}
+
+	gw := cfgOf(t, "CLAUDE_BASE_URL=https://gw.example.com/v1/\nCLAUDE_AUTH_TOKEN=EXAMPLE0123456789\nCLAUDE_MODEL=group/m\n")
+	env, err := claudeEnv(gw, Claude)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(env, " "); got != "ANTHROPIC_BASE_URL=https://gw.example.com ANTHROPIC_AUTH_TOKEN=EXAMPLE0123456789" {
+		t.Errorf("注入不对（/v1 要剥掉，否则拼成 /v1/v1/messages）：%s", got)
+	}
+	if got := Describe(gw, Claude); got != "claude / group/m @ gw.example.com" {
+		t.Errorf("走网关的 claude 要连端点一起报：%q", got)
+	}
+	if !ViaGateway(gw, Claude) {
+		t.Error("走网关的 claude 不该打 CLI 估的成本")
+	}
+
+	if _, err := claudeEnv(cfgOf(t, "CLAUDE_BASE_URL=https://gw.example.com\n"), Claude); err == nil {
+		t.Error("有端点没令牌应当报错，而不是拿空令牌去打网关")
+	}
+}
+
 // 端点里带路径、端口或 user:pass@ 时只取主机名：全量打出来太长，
 // 也避免把凭据写进日志。
 func TestDescribeTrimsEndpointToHost(t *testing.T) {
