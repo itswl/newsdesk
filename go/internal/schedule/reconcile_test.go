@@ -35,9 +35,9 @@ func report(t *testing.T, root, day, name string, at time.Time) {
 // 白烧一次模型调用，还会覆盖掉好的报告。
 func TestReconcileClearsStaleFailureWhenArtifactExists(t *testing.T) {
 	l, root := loopOn(t)
-	now := at("2026-09-17 10:30")
-	ai, _ := task.Find("ai") // 06:30
-	report(t, root, "2026-09-17", "ai-news.md", at("2026-09-17 10:11"))
+	now := at("2026-09-17 16:00")
+	ai, _ := task.Find("ai") // 15:30
+	report(t, root, "2026-09-17", "ai-news.md", at("2026-09-17 15:45"))
 
 	st := &State{Tasks: map[string]TaskState{
 		"ai": {Date: "2026-09-17", Status: "failed", Attempts: 1, Reason: "已取消"},
@@ -57,9 +57,9 @@ func TestReconcileClearsStaleFailureWhenArtifactExists(t *testing.T) {
 // 手动跑过的档在调度状态里根本没有记录。
 func TestReconcilePicksUpManualRun(t *testing.T) {
 	l, root := loopOn(t)
-	now := at("2026-09-17 12:00")
-	douban, _ := task.Find("douban") // 11:35
-	report(t, root, "2026-09-17", "douban.md", at("2026-09-17 11:50"))
+	now := at("2026-09-17 21:00")
+	douban, _ := task.Find("douban") // 20:35
+	report(t, root, "2026-09-17", "douban.md", at("2026-09-17 20:50"))
 
 	st := &State{Tasks: map[string]TaskState{}}
 	if !l.reconcile(douban, now, st) {
@@ -71,17 +71,17 @@ func TestReconcilePicksUpManualRun(t *testing.T) {
 }
 
 // ⚠️ 判据是「产出不早于预定时刻」，不是「今天有这个文件」。
-// Trending 有早间草稿：文件在，但那是上一轮的产物，16:40 那次仍然要跑。
-// 只看文件存在会把整档跳过，而且不报错。
+// Trending 有早间草稿（北京上午手动跑的，机器本地是前一天下午）：文件在，但那是
+// 上一轮的产物，01:40 那次仍然要跑。只看文件存在会把整档跳过，而且不报错。
 func TestReconcileIgnoresArtifactOlderThanSlot(t *testing.T) {
 	l, root := loopOn(t)
-	now := at("2026-09-17 16:45")
-	tr, _ := task.Find("trending") // 16:40
-	report(t, root, "2026-09-17", "github-trending_draft0917.md", at("2026-09-17 09:00"))
+	now := at("2026-09-17 02:45")
+	tr, _ := task.Find("trending") // 01:40
+	report(t, root, "2026-09-17", "github-trending_draft0917.md", at("2026-09-17 00:30"))
 
 	st := &State{Tasks: map[string]TaskState{}}
 	if l.reconcile(tr, now, st) {
-		t.Fatal("早间草稿不该让 16:40 那次被跳过")
+		t.Fatal("早间草稿不该让 01:40 那次被跳过")
 	}
 	if d := Decide(tr, now, st.Tasks[tr.Key]); d.Action != ActRun {
 		t.Fatalf("正式那次仍应运行，得到 %s", d.Action)

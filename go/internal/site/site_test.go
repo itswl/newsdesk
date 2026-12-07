@@ -764,7 +764,7 @@ func TestTabsCarryTodayStatus(t *testing.T) {
 		`class="tab absent bad" data-t="douban"`, `<i class="m">✘</i>`,
 		`<p class="none">今天失败了，重试 3 次后放弃`,
 		`class="tab absent pend" data-t="trending"`, `<i class="m">·</i>`,
-		`<p class="none">今天还没跑，计划 16:40</p>`,
+		`<p class="none">今天还没跑，计划 01:40</p>`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("缺 %s", want)

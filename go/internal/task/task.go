@@ -16,18 +16,20 @@ type Task struct {
 	Files []string // reports/<日期>/ 下的候选文件名（glob），取最新的那个
 }
 
-// ⚠️ 相邻两档间隔 5 小时 5 分是有意的：订阅的用量限额按 5 小时滚动窗口重置，
-// 隔满一个窗口才不互抢额度，多出的 5 分钟防止卡边界。
-// 约束是**不小于**一个窗口——比 5 小时窄会共用窗口，比它宽是安全的。
+// ⚠️ 相邻两档间隔不小于 5 小时 5 分是有意的（本表最宽 8 小时 45 分，更宽安全）：
+// 订阅的用量限额按 5 小时滚动窗口重置，隔满一个窗口才不互抢额度，多出的 5 分钟
+// 防止卡边界。约束是**不小于**一个窗口——比 5 小时窄会共用窗口。
 // 改时间表后 Validate() 会核对，不自洽就拒绝启动。
 //
-// 16:40 与 21:45 由历史产出时刻定的，不要轻易改：16:40 单次触发让 Trending
-// 的增量窗口天然对齐 24 小时，基线就是昨天同一时刻的快照。
+// 时刻是**机器本地时间**（2026-12-07 起跑在美国 Phoenix，UTC-7 无夏令时），换算到
+// 北京是 06:30 / 11:35 / 16:40 / 21:45——按「北京时刻不变」换算的，不要重新锚定到
+// 机器的钟上：各源（热榜、豆瓣、GitHub trending）按北京日的节奏翻新，Trending
+// 单次触发对齐 24 小时增量的性质也跟着北京时刻走。
 var All = []Task{
-	{Key: "ai", At: "06:30", Files: []string{"ai-news.md"}},
-	{Key: "douban", At: "11:35", Files: []string{"douban.md"}},
-	{Key: "trending", At: "16:40", Files: []string{"github-trending.md", "github-trending_draft*.md"}},
-	{Key: "momoyu", At: "21:45", Files: []string{"momoyu.md"}},
+	{Key: "ai", At: "15:30", Files: []string{"ai-news.md"}},
+	{Key: "douban", At: "20:35", Files: []string{"douban.md"}},
+	{Key: "trending", At: "01:40", Files: []string{"github-trending.md", "github-trending_draft*.md"}},
+	{Key: "momoyu", At: "06:45", Files: []string{"momoyu.md"}},
 }
 
 const (

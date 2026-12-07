@@ -283,7 +283,7 @@ func num(re *regexp.Regexp, s string) int {
 	return n
 }
 
-// latestSnapshot 找 date 之前最近一份基线，优先 t3（与 16:40 触发对齐），退回 t1。
+// latestSnapshot 找 date 之前最近一份基线，优先 t3（与 trending 触发对齐：机器本地 01:40，北京 16:40），退回 t1。
 func latestSnapshot(st *store.Store, date string) (string, *Snapshot) {
 	for _, tier := range []string{"t3", "t1"} {
 		hits, _ := filepath.Glob(filepath.Join(st.Root, "data", "trending", "*", "snap_"+tier+".json"))
