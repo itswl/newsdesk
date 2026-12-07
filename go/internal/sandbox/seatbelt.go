@@ -95,9 +95,23 @@ func bwrapArgs(deny, files, ro []string) []string {
 			argv = append(argv, "--ro-bind", "/dev/null", real(p))
 		}
 	}
+	// ro 的用途是把被 tmpfs 遮蔽的目录恢复成「可读不可写」。但挂载按顺序生效，
+	// 后面的绑定会盖掉前面的：config.conf 这类凭据文件既在 files（要 /dev/null
+	// 遮蔽）又在 ro（ProtectedPaths 列了仓库根所有条目），不跳过的话 ro 会把
+	// 真实内容重新绑回去——遮蔽形同虚设。seatbelt 是 deny 优先，没这个坑。
+	masked := map[string]bool{}
+	for _, p := range files {
+		if exists(p) {
+			masked[real(p)] = true
+		}
+	}
 	for _, p := range ro {
 		if exists(p) {
-			argv = append(argv, "--ro-bind", real(p), real(p))
+			rp := real(p)
+			if masked[rp] {
+				continue
+			}
+			argv = append(argv, "--ro-bind", rp, rp)
 		}
 	}
 	return argv
