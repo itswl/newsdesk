@@ -88,8 +88,8 @@ func (c *Client) Get(ctx context.Context, url string, headers map[string]string)
 
 func snippet(b []byte) string {
 	s := strings.TrimSpace(string(b))
-	if len(s) > 160 {
-		s = s[:160] + "…"
+	if r := []rune(s); len(r) > 160 {
+		s = string(r[:160]) + "…"
 	}
 	return s
 }
@@ -106,28 +106,48 @@ func StripControl(b []byte) []byte {
 }
 
 // GetWithHeaders 与 Get 相同，另外返回响应头（GitHub 的 Link 分页要用）。
+//
+// 瞬时 5xx/429 重试一次（Get 的 Retries 是给正文路径的，这条以前一次就放弃，
+// 瞬时 500 会让仓库快照整体变「404」）。429 只在没带 Retry-After 时短等。
 func (c *Client) GetWithHeaders(ctx context.Context, url string, headers map[string]string) ([]byte, http.Header, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, nil, err
+	var lastErr error
+	for attempt := 0; attempt <= 1; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-time.After(2 * time.Second):
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		req.Header.Set("User-Agent", UA)
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := c.HTTP.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+		resp.Body.Close()
+		if rerr != nil {
+			lastErr = rerr
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("HTTP %d: %s", resp.StatusCode, snippet(body))
+			if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+				continue
+			}
+			return body, resp.Header, lastErr
+		}
+		return body, resp.Header, nil
 	}
-	req.Header.Set("User-Agent", UA)
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-	resp, err := c.HTTP.Do(req)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-	if err != nil {
-		return nil, resp.Header, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return body, resp.Header, fmt.Errorf("HTTP %d: %s", resp.StatusCode, snippet(body))
-	}
-	return body, resp.Header, nil
+	return nil, http.Header{}, lastErr
 }
 
 // NetDown 这个错误是不是根本没连上：解析不了域名、拨不通、超时——不是连上了但内容不对。

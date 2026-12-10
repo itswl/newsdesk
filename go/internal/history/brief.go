@@ -61,8 +61,10 @@ const arxiv = "arXiv"
 //   - 近 7 天抓到过的链接 → 背景，「X 日已出现」，X 是窗内第一次出现那天；
 //   - arXiv 最新一批 → 今日。它每天发一批，06:30 开跑时最新一批总标着前一天，
 //     按日期规则会天天进背景；批次日期早于今天就注明「X 日批次」；
-//   - 其余按条目自带日期：今天的 → 今日，更早的 → 背景并写日期；
-//   - 没有日期的 → 今日，注明「日期不明」。宁可让读者看见，也不替它编一个新旧。
+//   - 其余按条目自带日期：今天的 → 今日，更早/未来日期的 → 背景并写日期；
+//   - 没有日期的 → 背景，注明「日期不明」。以前判今日：某源改了日期格式后
+//     整源条目当日全进「今日增量」，而且之后没有重复标记就一直占着今日。
+//     日期不明不等于今日——放背景里看得见、又不冒充增量。
 func JudgeAI(items []AIItem, seen map[string]string, date string) []Entry {
 	batch := ""
 	for _, it := range items {
@@ -74,18 +76,25 @@ func JudgeAI(items []AIItem, seen map[string]string, date string) []Entry {
 	for i, it := range items {
 		e := Entry{ID: i + 1, AIItem: it}
 		day := dayOf(it.Date)
-		first, rep := seen[NormLink(it.Link)]
+		var first string
+		var rep bool
+		if strings.TrimSpace(it.Link) != "" {
+			first, rep = seen[NormLink(it.Link)]
+		}
 		switch {
 		case rep:
 			e.Label = mmdd(first) + " 已出现"
 		case day == "":
-			e.Today, e.Label = true, "日期不明"
+			e.Label = "日期不明"
 		case strings.HasPrefix(it.Source, arxiv) && day == batch:
 			e.Today = true
 			if day < date {
 				e.Label = mmdd(day) + " 批次"
 			}
 		case day < date:
+			e.Label = mmdd(day)
+		case day > date:
+			// 未来日期多半是源的时区/时钟问题，不当今日增量冒充。
 			e.Label = mmdd(day)
 		default:
 			e.Today = true
@@ -129,6 +138,19 @@ func (r *Arrangement) UnknownList() string {
 		}
 	}
 	return b.String()
+}
+
+// isReplacerHeading 标题本身是不是程序要替换掉的那一节（「来源」「口径」开头的
+// 独立标题，后面只许跟分隔符或空白）：「政策口径」「消息来源核查」是模型正文里的
+// 正常小节，不能因为含子串就整节删除。
+func isReplacerHeading(name, kw string) bool {
+	name = strings.TrimSpace(name)
+	if !strings.HasPrefix(name, kw) {
+		return false
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(name, kw))
+	return rest == "" || strings.HasPrefix(rest, "：") || strings.HasPrefix(rest, ":") ||
+		strings.HasPrefix(rest, "（") || strings.HasPrefix(rest, "(")
 }
 
 var (
@@ -181,10 +203,12 @@ func ArrangeAI(src string, es []Entry, date, preface string) Arrangement {
 	}
 	for _, s := range secs {
 		switch {
-		case strings.Contains(s.name, "来源"):
+		case isReplacerHeading(s.name, "来源"):
+			// 只认本身就叫「来源（节）」的标题：以前含「来源」二字就整节删，
+			// 模型写个「消息来源核查」整节内容与引用就静默消失了。
 			r.OwnSources = true
 			continue
-		case strings.Contains(s.name, "口径"):
+		case isReplacerHeading(s.name, "口径"):
 			continue
 		case strings.Contains(s.name, "串线索"):
 			t, _ := r.cite(strings.Join(s.lines, "\n"), es)
@@ -202,7 +226,11 @@ func ArrangeAI(src string, es []Entry, date, preface string) Arrangement {
 	listed := map[string]bool{} // 同一篇在 HN 首页和 Algolia 里各一条，来源只列一次
 	for _, id := range ids {
 		e := es[id-1]
-		if k := NormLink(e.Link); !listed[k] {
+		k := NormLink(e.Link)
+		if strings.TrimSpace(e.Link) == "" {
+			k = fmt.Sprintf("nolink-%d", id) // 空链接各自列一行，不互相吞掉
+		}
+		if !listed[k] {
 			listed[k] = true
 			fmt.Fprintf(&b, "- %s：[%s](%s)\n", display(e), linkText(e.Title), href(e.Link))
 		}

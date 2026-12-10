@@ -33,19 +33,30 @@ const Cap = 12
 
 var reDate = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
 
-// daysBefore 按日期倒序返回 date 之前的数据目录。
+// daysBefore 按日期倒序返回 date 之前 n 个**日历日**内的数据目录。
+//
+// 以前是最近 n 个目录：停跑数日后恢复时，十天前的目录也算「近 7 天」。
+// 文案（prompt、报告）说的是近 7 天，就按日历算；目录比窗口老直接不算。
 func daysBefore(st *store.Store, src, date string, n int) [][2]string {
 	dirs, _ := filepath.Glob(filepath.Join(st.Root, "data", src, "*"))
+	cutoff := ""
+	if t, err := time.Parse("2006-01-02", date); err == nil {
+		cutoff = t.AddDate(0, 0, -n).Format("2006-01-02")
+	}
 	var days []string
 	for _, d := range dirs {
 		b := filepath.Base(d)
-		if reDate.MatchString(b) && b < date {
-			days = append(days, b)
+		if !reDate.MatchString(b) || b >= date {
+			continue
 		}
+		if cutoff != "" && b < cutoff {
+			continue
+		}
+		days = append(days, b)
 	}
 	sort.Sort(sort.Reverse(sort.StringSlice(days)))
-	if len(days) > n {
-		days = days[:n]
+	if cutoff == "" && len(days) > n {
+		days = days[:n] // date 认不出来（旧调用）：退回最近 n 个目录
 	}
 	out := make([][2]string, len(days))
 	for i, d := range days {
@@ -64,16 +75,15 @@ func loadJSON(path string, v any) bool {
 
 // NormLink 链接归一化，用于判重。
 //
-// ⚠️ 先小写再剥协议头：反过来的话 ^https?:// 是大小写敏感的，一条
-// HTTPS://EXAMPLE.COM/... 剥不掉协议头，就和它的小写版本判成两条，
-// 同一篇文章第二天会被当成新条目重新报一遍。
+// ⚠️ 协议头与主机名不区分大小写（HTTPS://EXAMPLE.COM/... 与小写版是同一条），
+// 所以只小写这两段；整串小写会把大小写敏感的路径/查询 ID 合并成一条。
 //
 // ⚠️ 查询参数只剥跟踪用的那几种，不能整段剥掉。以前 `?` 之后一概不要，HN 的
 // Ask/Tell/Launch 帖（`item?id=…`）、YouTube（`watch?v=…`）、WordPress（`?p=…`）
 // 各自塌成同一个链接：窗内第一帖之后的每一条新帖都被判成「X 日已出现」，日期还是
 // 别的帖子的。11-02 的 Mythos 泄露、11-04 的 Codex 训练开关都这样被写成了旧闻。
 func NormLink(u string) string {
-	s := strings.ToLower(strings.TrimSpace(u))
+	s := strings.TrimSpace(u)
 	if i := strings.IndexByte(s, '#'); i >= 0 {
 		s = s[:i]
 	}
@@ -81,10 +91,21 @@ func NormLink(u string) string {
 	if i := strings.IndexByte(s, '?'); i >= 0 {
 		s, query = s[:i], s[i+1:]
 	}
+	// 只小写「主机」部分：整串小写会把大小写敏感的 ID 合并
+	// （YouTube watch?v=AbC 与 ?v=aBc 是两条不同的视频）。
+	// 协议头不区分大小写、主机名不区分大小写，所以这两段小写是安全的，
+	// 路径与查询值原样保留。
+	if i := strings.Index(s, "://"); i >= 0 {
+		rest := s[i+3:]
+		host, path := rest, ""
+		if j := strings.IndexByte(rest, '/'); j >= 0 {
+			host, path = rest[:j], rest[j:]
+		}
+		s = strings.TrimPrefix(strings.ToLower(host), "www.") + path
+	} else if j := strings.IndexByte(s, '/'); j > 0 && strings.Contains(s[:j], ".") {
+		s = strings.TrimPrefix(strings.ToLower(s[:j]), "www.") + s[j:]
+	}
 	s = strings.TrimRight(s, "/")
-	s = strings.TrimPrefix(s, "https://")
-	s = strings.TrimPrefix(s, "http://")
-	s = strings.TrimPrefix(s, "www.")
 	var keep []string
 	for _, p := range strings.Split(query, "&") {
 		if p != "" && !trackingParam(p) {
@@ -102,6 +123,7 @@ func NormLink(u string) string {
 // 指向的东西却不变。宁可少认：多认一个，就有一批不同的内容被归成同一条。
 func trackingParam(p string) bool {
 	k, _, _ := strings.Cut(p, "=")
+	k = strings.ToLower(k)
 	if strings.HasPrefix(k, "utm_") {
 		return true
 	}

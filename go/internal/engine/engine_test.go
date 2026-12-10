@@ -361,7 +361,11 @@ func TestChildEnvScrubsAnthropicAndClaudeCode(t *testing.T) {
 	t.Setenv("CLAUDECODE", "1")
 	t.Setenv("CLAUDE_CODE_MESSAGING_TOKEN", "EXAMPLE")
 	t.Setenv("CLAUDE_CONFIG_DIR", "/tmp/cfg")
+	// 白名单外的一律不传：任意 *_TOKEN / 自定义变量进了引擎进程，模型一条
+	// env 就能读走。NEWSDESK_TEST_KEEP 这种未知变量必须被剔除。
 	t.Setenv("NEWSDESK_TEST_KEEP", "1")
+	t.Setenv("SOME_API_TOKEN", "EXAMPLE")
+	t.Setenv("LC_TIME", "zh_CN.UTF-8")
 	env := childEnv([]string{"ANTHROPIC_BASE_URL=https://gateway.example", "ANTHROPIC_AUTH_TOKEN=EXAMPLE"})
 	has := func(prefix string) bool {
 		for _, kv := range env {
@@ -371,12 +375,12 @@ func TestChildEnvScrubsAnthropicAndClaudeCode(t *testing.T) {
 		}
 		return false
 	}
-	for _, gone := range []string{"ANTHROPIC_API_KEY=", "CLAUDE_CODE_EFFORT_LEVEL=", "CLAUDECODE=", "CLAUDE_CODE_MESSAGING_TOKEN=", "ANTHROPIC_BASE_URL=https://stray"} {
+	for _, gone := range []string{"ANTHROPIC_API_KEY=", "CLAUDE_CODE_EFFORT_LEVEL=", "CLAUDECODE=", "CLAUDE_CODE_MESSAGING_TOKEN=", "ANTHROPIC_BASE_URL=https://stray", "NEWSDESK_TEST_KEEP=", "SOME_API_TOKEN="} {
 		if has(gone) {
 			t.Errorf("%s 不该传给引擎", gone)
 		}
 	}
-	for _, keep := range []string{"CLAUDE_CONFIG_DIR=/tmp/cfg", "NEWSDESK_TEST_KEEP=1", "ANTHROPIC_BASE_URL=https://gateway.example", "ANTHROPIC_AUTH_TOKEN=EXAMPLE"} {
+	for _, keep := range []string{"CLAUDE_CONFIG_DIR=/tmp/cfg", "LC_TIME=zh_CN.UTF-8", "ANTHROPIC_BASE_URL=https://gateway.example", "ANTHROPIC_AUTH_TOKEN=EXAMPLE"} {
 		if !has(keep) {
 			t.Errorf("%s 应当保留：%v", keep, env)
 		}

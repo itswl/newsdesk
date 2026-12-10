@@ -60,15 +60,15 @@ func TestBwrapResolvesSymlinkDestinations(t *testing.T) {
 		}
 		return p
 	}
-	agents := write("AGENTS.md", false)
+	agentsDir := write("agentsdir", true)
 	conf := write("config.conf", false)
 	godir := write("go", true)
-	if err := os.Symlink(agents, filepath.Join(root, "CLAUDE.md")); err != nil {
+	if err := os.Symlink(agentsDir, filepath.Join(root, "CLAUDE.md")); err != nil {
 		t.Fatal(err)
 	}
 
 	argv := strings.Join(bwrapArgs(
-		[]string{filepath.Join(root, "CLAUDE.md")},
+		[]string{filepath.Join(root, "CLAUDE.md"), conf},
 		[]string{conf},
 		[]string{godir, conf}, // 同一路径也在只读清单里（ProtectedPaths 的实际形状）
 	), " ")
@@ -81,10 +81,13 @@ func TestBwrapResolvesSymlinkDestinations(t *testing.T) {
 		}
 		return r
 	}
-	realAgents, realConf, realGo := resolve(agents), resolve(conf), resolve(godir)
+	realAgents, realConf, realGo := resolve(agentsDir), resolve(conf), resolve(godir)
 
 	if !strings.Contains(argv, "--tmpfs "+realAgents) {
 		t.Errorf("拒写目的地应解析成软链的真实路径 %s：%s", realAgents, argv)
+	}
+	if strings.Contains(argv, "--tmpfs "+realConf) {
+		t.Errorf("拒绝清单里的普通文件不该挂 tmpfs（bwrap 报 Destination is not a directory，整档沙箱起不来）：%s", argv)
 	}
 	if strings.Contains(argv, filepath.Join(root, "CLAUDE.md")) {
 		t.Errorf("argv 里不应再出现软链路径（bwrap 会拒绝挂载）：%s", argv)

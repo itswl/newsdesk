@@ -2,8 +2,10 @@ package history
 
 import (
 	"fmt"
+	"math"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/itswl/newsdesk/internal/store"
 )
@@ -23,6 +25,9 @@ func AIFirstSeen(st *store.Store, date string) map[string]string {
 		var past aiItems
 		loadJSON(filepath.Join(d[1], "items.json"), &past)
 		for _, it := range past.Items {
+			if strings.TrimSpace(it.Link) == "" {
+				continue // 空链接没有身份：收进 seen 会让此后所有无链接条目互相判重
+			}
 			k := NormLink(it.Link)
 			// daysBefore 由近到远，先到先得记下的是最近一次，不是 first_seen
 			if f, ok := seen[k]; !ok || d[0] < f {
@@ -43,6 +48,10 @@ func ainews(st *store.Store, date, dd string) (map[string]any, error) {
 	newCount := 0
 	rep := []map[string]any{}
 	for _, it := range cur.Items {
+		if strings.TrimSpace(it.Link) == "" {
+			newCount++ // 无链接条目无法判重，按新条目算（也没有出处可列）
+			continue
+		}
 		if first, ok := seen[NormLink(it.Link)]; ok {
 			rep = append(rep, map[string]any{
 				"title": it.Title, "source": it.Source, "first_seen": first})
@@ -101,15 +110,19 @@ type momoyuRaw struct {
 
 type mItem struct{ Title, Extra, Src string }
 
-func momoyuTitles(raw momoyuRaw) map[string]mItem {
+// momoyuTitles 按 (源， 规范化标题） 建表，limit>0 时每源只收前 limit 条。
+//
+// key 必须带源名：以前只有标题，同一标题在知乎+微博同时出现（通稿式标题很常见）
+// 时后者覆盖先者，持续在榜/热度比较用的是覆盖后的源与 extra，归因错位。
+func momoyuTitles(raw momoyuRaw, limit int) map[string]mItem {
 	out := map[string]mItem{}
 	for _, c := range raw.Data {
 		for _, s := range c.Data {
 			for i, it := range s.Data {
-				if i >= 15 {
+				if limit > 0 && i >= limit {
 					break
 				}
-				out[NormTitle(it.Title)] = mItem{it.Title, it.Extra, s.Name}
+				out[s.Name+"\x00"+NormTitle(it.Title)] = mItem{it.Title, it.Extra, s.Name}
 			}
 		}
 	}
@@ -120,7 +133,8 @@ func momoyuTitles(raw momoyuRaw) map[string]mItem {
 func momoyu(st *store.Store, date, dd string) (map[string]any, error) {
 	var cur momoyuRaw
 	loadJSON(filepath.Join(dd, "raw.json"), &cur)
-	today := momoyuTitles(cur)
+	today := momoyuTitles(cur, 15)
+	todayFull := momoyuTitles(cur, 0)
 
 	type snap struct {
 		day string
@@ -129,12 +143,25 @@ func momoyu(st *store.Store, date, dd string) (map[string]any, error) {
 	var hist []snap
 	var prevDay string
 	var prevRaw momoyuRaw
+	unionFull := map[string]bool{} // 窗内历史的全部条目（不限前 15），算 new_today 用
 	for _, d := range daysBefore(st, "momoyu", date, Window) {
 		var past momoyuRaw
 		if loadJSON(filepath.Join(d[1], "raw.json"), &past) && prevDay == "" && len(past.Data) > 0 {
 			prevDay, prevRaw = d[0], past
 		}
-		hist = append(hist, snap{d[0], momoyuTitles(past)})
+		hist = append(hist, snap{d[0], momoyuTitles(past, 15)})
+		for k := range momoyuTitles(past, 0) {
+			unionFull[k] = true
+		}
+	}
+	// new_today_count 按全量算（与 freshness 同一口径）：以前按前 15 的集合比，
+	// 第 16 名挤进前 15 会被算「今日新出现」，freshness 却说不算，自相矛盾。
+	// 持续在榜名单仍按前 15（模型可见的 parsed.txt 也只有前 15）。
+	fresh := 0
+	for k := range todayFull {
+		if !unionFull[k] {
+			fresh++
+		}
 	}
 
 	// 持续在榜的分两份。能比冷热的（今昨两头都读得出热度值）全列，冷热由 heatTrend 判好；
@@ -163,7 +190,7 @@ func momoyu(st *store.Store, date, dd string) (map[string]any, error) {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	total, fresh := 0, 0
+	total := 0
 	for _, k := range keys {
 		v := today[k]
 		var ds []string
@@ -177,8 +204,7 @@ func momoyu(st *store.Store, date, dd string) (map[string]any, error) {
 			}
 		}
 		if len(ds) == 0 {
-			fresh++
-			continue
+			continue // 不在窗内（前 15 口径）：不在持续名单里，new_today 已按全量另算
 		}
 		total++
 		days := len(ds) + 1
@@ -239,14 +265,16 @@ func momoyu(st *store.Store, date, dd string) (map[string]any, error) {
 	}
 	bySrc := map[string][]drop{}
 	nDrop := 0
-	if len(hist) > 0 {
-		for k, v := range hist[0].m {
-			if _, still := today[k]; still {
+	if prevDay != "" {
+		// 掉榜按全量比：上一期全集里有的、今天全集里没了的才算掉榜。
+		// 以前按前 15 比，第 15 名掉到第 16 名也算掉榜（其实还在榜上）。
+		for k, v := range momoyuTitles(prevRaw, 0) {
+			if _, still := todayFull[k]; still {
 				continue
 			}
 			if val, ok := heatValue(v.Extra); ok {
 				bySrc[v.Src] = append(bySrc[v.Src], drop{map[string]any{
-					"title": v.Title, "src": v.Src, "last_extra": v.Extra, "last_day": hist[0].day}, val})
+					"title": v.Title, "src": v.Src, "last_extra": v.Extra, "last_day": prevDay}, val})
 				nDrop++
 			}
 		}
@@ -414,8 +442,15 @@ func douban(st *store.Store, date, dd string) (map[string]any, error) {
 			"rating": det.Rating.Value, "count": det.Rating.Count}
 		if f, ok := first[m.ID]; ok {
 			row["since"] = f.day
-			row["rating_delta"] = round2(det.Rating.Value - f.d.Rating.Value)
-			row["count_delta"] = det.Rating.Count - f.d.Rating.Count
+			// 缺失值不进差值：未上映/未评分时 value 或 count 为 0，
+			// 用 0 减出来的 delta 是假信号（评分差 -8.1 之类）。缺了就不写
+			// 该字段，模型看到「无增量可比」而不是一个编出来的数。
+			if det.Rating.Value > 0 && f.d.Rating.Value > 0 {
+				row["rating_delta"] = round2(det.Rating.Value - f.d.Rating.Value)
+			}
+			if det.Rating.Count > 0 && f.d.Rating.Count > 0 {
+				row["count_delta"] = det.Rating.Count - f.d.Rating.Count
+			}
 		} else {
 			entered = append(entered, title)
 		}
@@ -444,17 +479,13 @@ func trending(st *store.Store, date, dd string) (map[string]any, error) {
 
 	type snap struct {
 		day   string
-		repos []string
+		repos []boardRow
 	}
 	var hist []snap
 	for _, d := range daysBefore(st, "trending", date, Window) {
 		var b []boardRow
 		loadJSON(filepath.Join(d[1], "page.json"), &b)
-		rs := make([]string, len(b))
-		for i, x := range b {
-			rs[i] = x.Repo
-		}
-		hist = append(hist, snap{d[0], rs})
+		hist = append(hist, snap{d[0], b})
 	}
 
 	rows := []map[string]any{}
@@ -473,12 +504,18 @@ func trending(st *store.Store, date, dd string) (map[string]any, error) {
 		seen := 0
 		for _, h := range hist {
 			for i, r := range h.repos {
-				if r == x.Repo {
+				if r.Repo == x.Repo {
 					if firstDay == "" {
 						firstDay = h.day
 					}
 					seen++
-					appear = append(appear, map[string]any{"date": h.day, "rank": i + 1})
+					// 用存档名次，不用切片位置重算：榜单部分缺条时位置会整体漂移，
+					// 重算的名次与那天页面上的名次对不上。
+					rank := r.Rank
+					if rank <= 0 {
+						rank = i + 1
+					}
+					appear = append(appear, map[string]any{"date": h.day, "rank": rank})
 					break
 				}
 			}
@@ -497,8 +534,8 @@ func trending(st *store.Store, date, dd string) (map[string]any, error) {
 	dropped := []string{}
 	if len(hist) > 0 {
 		for _, r := range hist[0].repos {
-			if !onBoard[r] {
-				dropped = append(dropped, r)
+			if !onBoard[r.Repo] {
+				dropped = append(dropped, r.Repo)
 			}
 		}
 	}
@@ -521,4 +558,7 @@ func cutStr(s []string, n int) []string {
 	}
 	return s
 }
-func round2(f float64) float64 { return float64(int(f*100+0.5)) / 100 }
+
+// round2 四舍五入到两位。以前用 int(f*100+0.5)：向零截断使负差恒偏大 0.01
+// （7.8-8.1 得 -0.29 而不是 -0.30）。
+func round2(f float64) float64 { return math.Round(f*100) / 100 }

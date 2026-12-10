@@ -2,6 +2,7 @@ package history
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 )
@@ -45,15 +46,18 @@ func heatTrend(src, prev, today string) (change, trend string, ratio float64, ok
 		return "", "", 0, false
 	}
 	ratio = t / p
-	change = fmt.Sprintf("%+.0f%%", (ratio-1)*100)
+	// 按**舍入后显示的整数百分比**判趋势：以前显示 +5% 判「没再涨」、显示
+	// +10% 判「持平」，读者对不上。判据与显示同源（四舍五入后的整数）。
+	pct := math.Round((ratio - 1) * 100)
+	change = fmt.Sprintf("%+.0f%%", pct)
 	switch {
-	case instantHeat[src] && ratio >= 1.1:
+	case instantHeat[src] && pct >= 10:
 		trend = "升温"
-	case instantHeat[src] && ratio <= 0.9:
+	case instantHeat[src] && pct <= -10:
 		trend = "降温"
 	case instantHeat[src]:
 		trend = "持平"
-	case ratio >= 1.05:
+	case pct >= 5:
 		trend = "还在涨"
 	default:
 		trend = "没再涨"

@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/itswl/newsdesk/internal/engine"
@@ -32,6 +34,12 @@ type TaskState struct {
 	// Offline 上一次失败时本机连不上外网。这种失败不计入 Attempts，隔 offlineRetry 再试，
 	// 直到补跑截止——见 MarkOffline。
 	Offline bool `json:"offline,omitempty"`
+	// Final 这次失败是终局：配额/余额/凭据/审核四类（见 decide.giveUp）或已满
+	// maxAttempts。必须落盘——以前只在 AfterRun 的返回值里，Decide 看不到，
+	// 配额失败在 3 分钟后被当成普通失败重试，一路烧到第 3 次还重复告警。
+	Final bool `json:"final,omitempty"`
+	// FailKind 失败类别（engine.Failure 的字符串形态），供事后回答「为什么停」。
+	FailKind string `json:"fail_kind,omitempty"`
 	// Fallback 这一档是主引擎失败、由兜底引擎跑出来的；FallbackWhy 是主引擎当时的
 	// 失败类别（quota / balance / auth / moderation / other）。
 	//
@@ -80,19 +88,34 @@ func Load(path string) (*State, error) {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return s, fmt.Errorf("状态文件损坏（%w）——当日任务会被当成未跑过而重跑: %s", err, path)
 	}
+	// 单条目损坏不静默吞：以前解不开就跳过该任务，attempts 清零（多烧模型调用）
+	// 或 skipped 被重判 miss 重复告警，而 Load 不报错、没人知道。把坏条目名攒
+	// 成一个错误带回去，好条目照常生效，调用方告警一次即可。
+	var bad []string
 	for k, v := range m {
 		switch k {
 		case keyAudit:
-			_ = json.Unmarshal(v, &s.Audit)
+			if err := json.Unmarshal(v, &s.Audit); err != nil {
+				bad = append(bad, k)
+			}
 			continue
 		case keyFallbackSince:
-			_ = json.Unmarshal(v, &s.FallbackSince)
+			if err := json.Unmarshal(v, &s.FallbackSince); err != nil {
+				bad = append(bad, k)
+			}
 			continue
 		}
 		var ts TaskState
-		if json.Unmarshal(v, &ts) == nil {
-			s.Tasks[k] = ts
+		if err := json.Unmarshal(v, &ts); err != nil {
+			bad = append(bad, k)
+			continue
 		}
+		s.Tasks[k] = ts
+	}
+	if len(bad) > 0 {
+		sort.Strings(bad)
+		return s, fmt.Errorf("状态文件里 %d 个条目损坏，已跳过（%s）: %s",
+			len(bad), strings.Join(bad, ", "), path)
 	}
 	return s, nil
 }

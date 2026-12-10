@@ -14,7 +14,9 @@ export async function fetchStatus(env: Env): Promise<Fetched> {
   try {
     // cacheTtl: 0 —— 必须绕开自己的边缘缓存，否则读到的是刚才那份，
     // 「陈旧」这件事正好被自己藏住了
-    const res = await fetch(origin(env) + '/status.json', { cf: { cacheTtl: 0 } });
+    // 应用层超时（同 notify）：端点接了不回时这一轮不能无限挂住。
+    const res = await fetch(origin(env) + '/status.json',
+      { cf: { cacheTtl: 0 }, signal: AbortSignal.timeout(10_000) });
     return { ok: res.ok, status: res.status, text: res.ok ? await res.text() : '' };
   } catch (e) {
     return { ok: false, status: 0, text: '', error: errText(e) };

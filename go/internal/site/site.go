@@ -65,7 +65,11 @@ func Build(o Options) error {
 	if err := b.collectDays(); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(o.Out, 0o755); err != nil {
+	// 输出目录是生成物，先清干净再写：摘掉一门语言、删掉某天报告后，
+	// 陈旧页面必须消失，否则 PUBLIC_DAYS=0 时它们留在本地树里被原样
+	// 同步进公开桶、一直能猜地址打开。窗口版的 staging 在 pipeline 侧
+	// 已经先清，这里是本地全量树同款保证。
+	if err := cleanOutDir(o.Out, o.Root); err != nil {
 		return err
 	}
 	// 图标与 webapp 清单不依赖日期，先写：页面里引用它们，缺了就是一堆 404
@@ -196,8 +200,10 @@ func (b *Builder) reportFile(day string, t task.Task) (string, bool) {
 			if b.o.Lang != i18n.En && isTranslated(h) {
 				continue
 			}
-			st, err := os.Stat(h)
-			if err != nil {
+			// Lstat 且拒符号链接：分析层能在 reports/ 里建链接，Stat 跟随
+			// 链接会读到仓库外文件，翻译/建站/发布就成了外发通道。
+			st, err := os.Lstat(h)
+			if err != nil || st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
 				continue
 			}
 			if m := st.ModTime().Unix(); m > bestMod {
@@ -206,6 +212,26 @@ func (b *Builder) reportFile(day string, t task.Task) (string, bool) {
 		}
 	}
 	return best, best != ""
+}
+
+// cleanOutDir 清空并重建输出目录。守卫拒绝把仓库根本身或其祖先当输出目录
+// ——那会把源码删了。输出目录按约定都在仓库根之下（site/ 或 state/publish/）。
+func cleanOutDir(out, root string) error {
+	absOut, err := filepath.Abs(out)
+	if err != nil {
+		return err
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	if absOut == absRoot || strings.HasPrefix(absRoot, absOut+string(filepath.Separator)) {
+		return fmt.Errorf("输出目录 %s 不能是仓库根或其祖先，拒绝清空", absOut)
+	}
+	if err := os.RemoveAll(absOut); err != nil {
+		return err
+	}
+	return os.MkdirAll(absOut, 0o755)
 }
 
 // isTranslated 判断是不是某个语言的译文（.en.md 这类）。
@@ -239,7 +265,22 @@ func (b *Builder) logf(format string, a ...any) {
 	fmt.Fprintf(w, format, a...)
 }
 
-func esc(s string) string { return html.EscapeString(s) }
+func esc(s string) string { return html.EscapeString(stripIllegalXML(s)) }
+
+// stripIllegalXML 去掉 XML 1.0 不允许的字符（C0 控制符、U+FFFE/U+FFFF）。
+// 正文引的是别人写的标题与简介，混入一个 \x01 就会让整个 feed 变成非法
+// XML 被阅读器整份拒绝——而且不报错。HTML 侧同样无用，一并在 esc 里清。
+func stripIllegalXML(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\n' || r == '\r' {
+			return r
+		}
+		if r < 0x20 || r == 0xFFFE || r == 0xFFFF {
+			return -1
+		}
+		return r
+	}, s)
+}
 
 // langURL 某语言的绝对基址：默认语言在根，其余带 /<lang>。
 //
@@ -250,10 +291,13 @@ func (b *Builder) langURL(l i18n.Lang) string {
 	if b.o.SiteURL == "" {
 		return ""
 	}
+	// 尾斜杠是人最自然的写法：https://域名/ 直接拼会得到 //日期.html，
+	// 条目链接被 Worker 白名单挡成 404，id 还变样让阅读器重推旧条目。
+	base := strings.TrimRight(b.o.SiteURL, "/")
 	if l == b.rootLang {
-		return b.o.SiteURL
+		return base
 	}
-	return b.o.SiteURL + "/" + string(l)
+	return base + "/" + string(l)
 }
 
 func (b *Builder) baseURL() string { return b.langURL(b.o.Lang) }
@@ -261,6 +305,11 @@ func (b *Builder) baseURL() string { return b.langURL(b.o.Lang) }
 // renderBody 读报告并渲染。繁体在这里现转，不落盘——24 KB 报告转换 0.02 秒，
 // 存一份反而多一处会过期的副本。
 func (b *Builder) renderBody(path string) (string, error) {
+	if fi, err := os.Lstat(path); err != nil {
+		return "", err
+	} else if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("报告是符号链接或非普通文件，拒绝跟随读取: %s", path)
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return "", err

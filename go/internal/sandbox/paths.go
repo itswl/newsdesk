@@ -26,8 +26,12 @@ func DenyDirs(home string) []string {
 		// 其他 AI/agent 工具的凭据与会话。
 		// 这一类最容易漏：装一个新 CLI 就多一份明文密钥。
 		// 会话记录尤其要拒——里面常有粘贴进去的密钥和内部信息。
+		// 2026-12-09 评审在本机实测到清单外确实躺着这几家（装了新 CLI 就多一份）；
+		// 机器特有的追加在 sandbox-paths.local，不写死在这里的归 doctor 提醒。
 		j(".claude"), j(".codex"), j(".gemini"), j(".cc-switch"),
 		j(".pi"), j(".larkin"), j(".cursor"), j(".config", "zed"),
+		j(".local", "share", "opencode"), j(".copilot"), j(".grok"),
+		j(".hermes"), j(".openclaw"),
 		// 浏览器 Cookie / 数据
 		j("Library", "Cookies"), j("Library", "Application Support", "Google"),
 		j("Library", "Application Support", "Firefox"), j("Library", "Messages"),
@@ -45,7 +49,7 @@ func DenyFiles(home, root string) []string {
 	j := func(p ...string) string { return filepath.Join(append([]string{home}, p...)...) }
 	return []string{
 		j(".netrc"), j(".npmrc"), j(".pypirc"), j(".git-credentials"),
-		j(".claude.json"),
+		j(".claude.json"), j(".bash_history"),
 		filepath.Join(root, "config.conf"),
 		filepath.Join(root, "sandbox-paths.local"),
 		filepath.Join(root, "ts", "wrangler.toml"),
@@ -128,17 +132,24 @@ func ProtectedPaths(home, root string) ([]string, error) {
 
 // LocalExtra 机器特有的敏感路径。denylist 天然会漂移——换机器、装新 CLI，
 // 上面那份清单就又落后一次。这个文件不进版本控制，一行一个路径。
+//
+// 路径支持 ~/ 展开：操作者按最自然的写法填 ~/... 时若原样传给 seatbelt/bwrap，
+// 规则永远匹配不上真实文件、静默无效（doctor 会对这种写法判坏，见那边的校验）。
 func LocalExtra(root string) []string {
 	raw, err := os.ReadFile(filepath.Join(root, "sandbox-paths.local"))
 	if err != nil {
 		return nil
 	}
+	home, _ := os.UserHomeDir()
 	var out []string
 	for _, l := range strings.Split(string(raw), "\n") {
 		if i := strings.IndexByte(l, '#'); i >= 0 {
 			l = l[:i]
 		}
 		if l = strings.TrimSpace(l); l != "" {
+			if l == "~" || strings.HasPrefix(l, "~/") {
+				l = filepath.Join(home, strings.TrimPrefix(l, "~"))
+			}
 			out = append(out, l)
 		}
 	}
@@ -154,11 +165,29 @@ func LocalExtra(root string) []string {
 func DenyForEngine(home, root, engine string) []string {
 	skip := map[string]string{"codex": filepath.Join(home, ".codex")}[engine]
 	var out []string
+	seen := map[string]bool{}
 	for _, d := range append(DenyDirs(home), LocalExtra(root)...) {
 		if skip != "" && d == skip {
 			continue
 		}
+		if seen[d] {
+			continue // LocalExtra 与内置清单重叠时去重：bwrap 同路径重复挂载没意义
+		}
+		seen[d] = true
 		out = append(out, d)
+	}
+	return out
+}
+
+// DedupPaths 清单去重保序（LocalExtra 与内置清单可能重叠）。
+func DedupPaths(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, p := range in {
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
 	}
 	return out
 }

@@ -97,6 +97,47 @@ func TestDecideStopsAfterMaxAttempts(t *testing.T) {
 	}
 }
 
+// ⚠️ 终局要落盘：以前 Final 只在 AfterRun 返回值里，Decide 看不到，
+// 配额失败 attempts=1、3 分钟后仍被拉去重试，一路烧到第 3 次并重复告警。
+func TestFinalFailureIsPersistedAndStopsRetries(t *testing.T) {
+	now := at("2026-09-17 16:50")
+	st, final := AfterRun(TaskState{}, "2026-09-17", "claude", engine.FailQuota, errors.New("quota"), 0, now)
+	if !final || !st.Final || st.FailKind != "quota" {
+		t.Fatalf("终局没有落进状态：%+v final=%v", st, final)
+	}
+	if d := Decide(trending, now.Add(3*time.Minute), st); d.Action != ActWait {
+		t.Fatalf("终局后不该重试，得到 %s（%s）", d.Action, d.Reason)
+	}
+	// 普通失败第一次不终局，照常退避重试
+	st2, _ := AfterRun(TaskState{}, "2026-09-17", "claude", engine.FailOther, errors.New("x"), 0, now)
+	if st2.Final {
+		t.Fatal("普通失败第一次不该终局")
+	}
+}
+
+// 最后一档睡过午夜：补跑窗口开到次日 06:00，午夜后应补昨天的档、
+// 按昨天的日期归属，而不是去看今天 21:45 就等到明天。
+func TestDecideCatchupYesterdayAfterMidnight(t *testing.T) {
+	momoyu, _ := task.Find("momoyu") // 21:45，窗口到次日 06:00
+	d := Decide(momoyu, at("2026-09-18 00:30"), TaskState{})
+	if d.Action != ActRun || d.Day != "2026-09-17" {
+		t.Fatalf("午夜后应补跑昨天的档，得到 %s day=%s（%s）", d.Action, d.Day, d.Reason)
+	}
+	// 窗口过了（06:30 之后今天 ai 的时刻也过了）：昨天留下的非终局失败判 miss
+	st := TaskState{Date: "2026-09-17", Status: "failed", Attempts: 1,
+		LastAttempt: at("2026-09-17 22:00").Unix()}
+	d = Decide(momoyu, at("2026-09-18 05:59"), st)
+	if d.Action != ActRun || d.Day != "2026-09-17" {
+		t.Fatalf("窗口内（06:00 前）应补跑昨天的档，得到 %s day=%s（%s）", d.Action, d.Day, d.Reason)
+	}
+	d = Decide(momoyu, at("2026-09-18 06:01"), st)
+	// 06:01 已过截止（06:00），但此时已过今天第一档 ai（06:30 未到）——
+	// 仍在「今天 momoyu 未到点」分支：非终局失败应判 miss。
+	if d.Action != ActMiss || d.Day != "2026-09-17" {
+		t.Fatalf("越过截止应判昨天 miss，得到 %s day=%s（%s）", d.Action, d.Day, d.Reason)
+	}
+}
+
 // 配额/余额/凭据这三类重试帮不上忙，第一次失败就该终局。
 func TestAfterRunGivesUpOnHardFailures(t *testing.T) {
 	now := at("2026-09-17 16:50")

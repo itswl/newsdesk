@@ -73,7 +73,9 @@ func Site(root string, cfg *config.Config, out io.Writer) (localDir, publicDir s
 
 	days := cfg.Int("PUBLIC_DAYS", 0)
 	if days <= 0 {
-		// 不限制窗口时两份是一样的，没必要生成两遍
+		// 不限制窗口时两份是一样的，没必要生成两遍。但发布源必须是刚生成的
+		// 干净树：localDir 由 site.Build 开头清掉旧产物（见 site.Build），
+		// 摘语言/删报告的陈旧页不会跟着同步上去。
 		return localDir, localDir, nil
 	}
 	publicDir = filepath.Join(root, "state", "publish")
@@ -127,9 +129,17 @@ func Republish(ctx context.Context, root string, cfg *config.Config, dry bool, o
 		dirs = append(dirs, publicDir)
 	}
 	if err := LeakGate(root, cfg, out, dirs...); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrLeak, err)
 	}
-	return Publish(ctx, root, publicDir, cfg, dry, out)
+	if err := Publish(ctx, root, publicDir, cfg, dry, out); err != nil {
+		return fmt.Errorf("%w: %w", ErrPublish, err)
+	}
+	if !dry {
+		if merr := MarkAllDone(root); merr != nil && out != nil {
+			fmt.Fprintf(out, "  ⚠ 完成标记写入失败：%v\n", merr)
+		}
+	}
+	return nil
 }
 
 // LeakCheck 发布前扫产出。命中就拒绝发布——报告第二天就在公开站点上，
@@ -137,7 +147,14 @@ func Republish(ctx context.Context, root string, cfg *config.Config, dry bool, o
 //
 // out 是结果写到哪（任务日志或终端）；nil 时写标准输出。
 func LeakCheck(root string, cfg *config.Config, out io.Writer, dirs ...string) error {
-	hits := leak.Scan(dirs, secretValues(cfg))
+	hits, serr := leak.Scan(dirs, secretValues(cfg))
+	if serr != nil {
+		// 扫不干净就不能放行：以前扫描出错静默跳过文件，等于没扫就发布。
+		if out != nil {
+			fmt.Fprintf(out, "!! 凭据自检扫描出错，拒绝发布：%v\n", serr)
+		}
+		return fmt.Errorf("凭据自检扫描失败，已拒绝发布: %w", serr)
+	}
 	if leak.Report(out, root, hits) {
 		return fmt.Errorf("产出里发现 %d 处疑似凭据，已拒绝发布", len(hits))
 	}

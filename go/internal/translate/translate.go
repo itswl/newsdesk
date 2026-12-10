@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -141,32 +142,88 @@ func (c *Client) call(ctx context.Context, text string) (string, Usage, error) {
 			sb.WriteString(c.Text)
 		}
 	}
-	// 截断是静默失败里最难发现的一种：文件看着正常，只是后半截没了
-	if r.StopReason == "max_tokens" {
-		return "", Usage{}, fmt.Errorf("输出被 max_tokens=%d 截断，译文不完整: %w", maxTokens, errTruncated)
+	// 截断是静默失败里最难发现的一种：文件看着正常，只是后半截没了。
+	// 认的不只是 Anthropic 的 max_tokens：换网关后它回 length / max_output_tokens
+	// 时漏检，就会把半截译文当成功写盘。截断时用量照常带回（这次调用真金白银
+	// 花了），不然失败块的成本凭空消失。
+	u := Usage{r.Usage.Input, r.Usage.Output}
+	switch r.StopReason {
+	case "max_tokens", "length", "max_output_tokens":
+		return "", u, fmt.Errorf("输出被截断（stop_reason=%s，上限 %d），译文不完整: %w",
+			r.StopReason, maxTokens, errTruncated)
 	}
 	if strings.TrimSpace(sb.String()) == "" {
-		return "", Usage{}, fmt.Errorf("返回空内容: %s", snip(raw))
+		return "", u, fmt.Errorf("返回空内容: %s", snip(raw))
 	}
-	return sb.String(), Usage{r.Usage.Input, r.Usage.Output}, nil
+	return sb.String(), u, nil
 }
 
 // Shape 结构指纹。翻译把表格列数或标题层级改了，页面会当场崩——但不会报错。
-type Shape struct{ Tables, Links, Headings, Fences int }
+//
+// Cols 是每行表格的列数、URLs 是链接原文序列：以前 Tables 只数行数、Links
+// 只计数，吞掉一整列或换掉一个 URL 指纹可以完全不变，英文站静默损坏。
+type Shape struct {
+	Tables, Links, Headings, Fences int
+	Cols                            []int
+	URLs                            []string
+}
 
 var (
 	reTableRow = regexp.MustCompile(`(?m)^\|`)
-	reLink     = regexp.MustCompile(`\]\(https?://`)
+	reLink     = regexp.MustCompile(`\]\(https?://[^)\s]+\)`)
 	reHeading  = regexp.MustCompile(`(?m)^#{1,6} `)
 )
 
 func ShapeOf(md string) Shape {
-	return Shape{
+	s := Shape{
 		Tables:   len(reTableRow.FindAllString(md, -1)),
 		Links:    len(reLink.FindAllString(md, -1)),
 		Headings: len(reHeading.FindAllString(md, -1)),
 		Fences:   strings.Count(md, "```"),
 	}
+	for _, line := range strings.Split(md, "\n") {
+		if strings.HasPrefix(line, "|") {
+			// 列数 = 竖线数-1（行首行尾各一条）；行内转义的 \| 罕见，按字面数。
+			s.Cols = append(s.Cols, strings.Count(line, "|")-1)
+		}
+	}
+	for _, m := range reLink.FindAllString(md, -1) {
+		// ](url) 去掉外壳留 url 本身，比对的是地址不是「有个链接」。
+		s.URLs = append(s.URLs, m[2:len(m)-1])
+	}
+	return s
+}
+
+// colsBroken 表格列结构是否坏到必须拦截：行数差超过 1，或同列数的行频次
+// 对不上。行数相等时频次必须全等；差一行时允许该行那一列频次差 1（L1<=2）。
+func colsBroken(a, b Shape) bool {
+	if abs(len(a.Cols)-len(b.Cols)) > 1 {
+		return true
+	}
+	fa, fb := map[int]int{}, map[int]int{}
+	for _, c := range a.Cols {
+		fa[c]++
+	}
+	for _, c := range b.Cols {
+		fb[c]++
+	}
+	l1 := 0
+	for c := range fa {
+		d := fa[c] - fb[c]
+		if d < 0 {
+			d = -d
+		}
+		l1 += d
+	}
+	for c := range fb {
+		if _, ok := fa[c]; !ok {
+			l1 += fb[c]
+		}
+	}
+	if len(a.Cols) == len(b.Cols) {
+		return l1 != 0
+	}
+	return l1 > 2
 }
 
 // Chunks 按标题切块，切点在标题之前，所以拼回去是无损的。
@@ -301,6 +358,13 @@ func (c *Client) File(ctx context.Context, src string, force bool) (FileResult, 
 			}
 		}
 	}
+	if fi, err := os.Lstat(src); err != nil {
+		return FileResult{}, err
+	} else if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		// reports/ 里出现符号链接时拒绝跟随：源文件链接到仓库外时，翻译
+		// 会把目标内容发往兜底网关——正是发布前自检要拦的那条路径。
+		return FileResult{}, fmt.Errorf("源文件是符号链接或非普通文件，拒绝翻译: %s", src)
+	}
 	raw, err := os.ReadFile(src)
 	if err != nil {
 		return FileResult{}, err
@@ -328,9 +392,9 @@ func (c *Client) File(ctx context.Context, src string, force bool) (FileResult, 
 			var last error
 			for a := 1; a <= retries; a++ {
 				seg, usage, err := c.call(ctx, p)
+				usages[i] = usage // 失败那次的用量也记：钱已经花了
 				if err == nil {
 					parts[i] = strings.Trim(seg, "\n")
-					usages[i] = usage
 					return
 				}
 				last = err
@@ -352,28 +416,42 @@ func (c *Client) File(ctx context.Context, src string, force bool) (FileResult, 
 	wg.Wait()
 
 	var u Usage
-	for i, err := range errs {
-		if err != nil {
-			return FileResult{}, err
-		}
+	for i := range usages {
 		u.Input += usages[i].Input
 		u.Output += usages[i].Output
 	}
-	out := strings.Join(parts, "\n\n") + "\n"
+	for _, err := range errs {
+		if err != nil {
+			// 整文件失败也把已成功块的用量带回去——以前直接丢弃，
+			// 翻译成本记账在长报告失败时凭空少一截。
+			return FileResult{Usage: u}, err
+		}
+	}
+	out := joinParts(parts) + "\n"
 
 	a, b := ShapeOf(text), ShapeOf(out)
-	var warn []string
-	// 链接与代码围栏必须一字不差；表格与标题允许 ±1（译文偶尔会合并一个空行）
-	if a.Links != b.Links {
-		warn = append(warn, fmt.Sprintf("links %d→%d", a.Links, b.Links))
+	var warn, hard []string
+	// 损坏级差异拦截不写盘：结构塌掉的译文发出去是「英文站静默损坏」，
+	// 比缺这一篇更糟（缺了至少看得见）。±1 的行数/标题数差仍只警告。
+	if !slices.Equal(a.URLs, b.URLs) {
+		hard = append(hard, fmt.Sprintf("links %d→%d-urls-differ", a.Links, b.Links))
 	}
 	if a.Fences != b.Fences {
-		warn = append(warn, fmt.Sprintf("fences %d→%d", a.Fences, b.Fences))
+		hard = append(hard, fmt.Sprintf("fences %d→%d", a.Fences, b.Fences))
 	}
-	if abs(a.Tables-b.Tables) > 1 {
-		warn = append(warn, fmt.Sprintf("tables %d→%d", a.Tables, b.Tables))
+	if colsBroken(a, b) {
+		hard = append(hard, fmt.Sprintf("table-cols rows %d→%d", a.Tables, b.Tables))
 	}
 	if abs(a.Headings-b.Headings) > 1 {
+		hard = append(hard, fmt.Sprintf("headings %d→%d", a.Headings, b.Headings))
+	}
+	if len(hard) > 0 {
+		return FileResult{Usage: u}, fmt.Errorf("译文结构损坏（%s），拒绝写入", strings.Join(hard, " "))
+	}
+	if abs(a.Tables-b.Tables) == 1 {
+		warn = append(warn, fmt.Sprintf("tables %d→%d", a.Tables, b.Tables))
+	}
+	if abs(a.Headings-b.Headings) == 1 {
 		warn = append(warn, fmt.Sprintf("headings %d→%d", a.Headings, b.Headings))
 	}
 
@@ -410,6 +488,9 @@ func (c *Client) Day(ctx context.Context, root, date string, force bool) (Usage,
 		switch {
 		case err != nil:
 			failed++
+			// 失败篇已花的用量也要进总账（File 已带回部分用量）
+			total.Input += r.Usage.Input
+			total.Output += r.Usage.Output
 			fmt.Fprintf(c.w(), "  ✗ %s  %v\n", rel, err)
 		case r.Skipped:
 			fmt.Fprintf(c.w(), "  · %s  已是最新，跳过\n", rel)
@@ -443,10 +524,35 @@ func abs(n int) int {
 	}
 	return n
 }
+
+// joinParts 拼分块译文。切点落在表格行之间时必须用单个换行拼：空行会
+// 终止表格，行数指纹却不变，后面的行变成普通段落（表格当场崩但没人报错）。
+// 其余位置保留空行（原文就是段落分隔）。
+func joinParts(parts []string) string {
+	var sb strings.Builder
+	for i, p := range parts {
+		if i > 0 {
+			prev := parts[i-1]
+			lastLine := prev[strings.LastIndexByte(prev, '\n')+1:]
+			firstLine := p
+			if j := strings.IndexByte(p, '\n'); j >= 0 {
+				firstLine = p[:j]
+			}
+			if strings.HasPrefix(lastLine, "|") && strings.HasPrefix(firstLine, "|") {
+				sb.WriteString("\n")
+			} else {
+				sb.WriteString("\n\n")
+			}
+		}
+		sb.WriteString(p)
+	}
+	return sb.String()
+}
+
 func snip(b []byte) string {
 	s := strings.TrimSpace(string(b))
-	if len(s) > 200 {
-		s = s[:200]
+	if r := []rune(s); len(r) > 200 {
+		s = string(r[:200])
 	}
 	return s
 }

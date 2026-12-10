@@ -72,6 +72,20 @@ func readPID(root string) (int, bool) {
 
 func alive(pid int) bool { return syscall.Kill(pid, 0) == nil }
 
+// pidIsOurs pid 文件里的进程还是不是本机调度器。
+//
+// pid 文件残留、进程被强杀后 pid 被 OS 复用给无关程序时，没有这层核对
+// stop 会对一个毫不相干的进程发 SIGTERM。/proc 读不到（非 Linux）返回
+// true：退回旧行为，那台机器上 pid 文件和进程同属、误杀窗口小得多。
+func pidIsOurs(pid int) bool {
+	raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
+	if err != nil {
+		return true
+	}
+	cmd := strings.ReplaceAll(string(raw), "\x00", " ")
+	return strings.Contains(cmd, "newsdesk") && strings.Contains(cmd, "schedule")
+}
+
 // cmdStop 停掉后台调度器。
 //
 // 发 SIGTERM 而不是 SIGKILL：调度器要把手上的任务收干净、删掉 pid 文件。
@@ -89,6 +103,10 @@ func cmdStop(ctx context.Context, args []string) error {
 	}
 	if !alive(pid) {
 		fmt.Printf("调度器没在运行（pid %d 已不存在），清掉残留的 pid 文件\n", pid)
+		return os.Remove(pidPath(root))
+	}
+	if !pidIsOurs(pid) {
+		fmt.Printf("pid %d 还活着，但不是 newsdesk 调度器（pid 已被复用），不发信号，清掉残留的 pid 文件\n", pid)
 		return os.Remove(pidPath(root))
 	}
 	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {

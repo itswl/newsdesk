@@ -44,10 +44,13 @@ export function verdictOf(status: number, ok: boolean, text: string): string | n
 export async function notify(env: Env, title: string, text: string): Promise<void> {
   if (!env.ALERT_WEBHOOK) return;
   try {
+    // 应用层超时：webhook 端「接了连接不回话」时这一轮自查不能无限挂着，
+    // 后面的新简报推送线还排在同一轮里（见 cron.tick 的串行编排）。
     const r = await fetch(env.ALERT_WEBHOOK, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: buildPayload(title, text, env.ALERT_PAYLOAD),
+      signal: AbortSignal.timeout(10_000),
     });
     const bad = verdictOf(r.status, r.ok, await r.text());
     if (bad) console.log('告警发送失败', redact(bad, env));

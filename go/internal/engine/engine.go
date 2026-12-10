@@ -1,9 +1,15 @@
 // Package engine 调用分析引擎（claude / codex / 第三方 API 端点）。
 //
-// 每个引擎恰好一层沙箱，机制不同但边界等价：
+// 每个引擎恰好一层沙箱，机制不同：
 //
 //	claude —— 用它自带的沙箱（跨平台，权限文件由 internal/sandbox 渲染）
 //	codex  —— 自带的只限制写不限制读，改用外层 seatbelt / bubblewrap
+//
+// ⚠️ 两层边界并不等价（2026-12 代码评审纠正旧说法「边界等价」）：codex 整个
+// 进程（含 CLI 本身）在外层沙箱内，CLI 要出网连模型，所以那层没有网络隔离，
+// 且 ~/.codex 是它的认证目录、必须豁免。claude 的沙箱只约束模型跑的命令，
+// 本身可拒 ~/.claude 并禁网。codex 路径弱于 claude——选用 codex 时不要按
+// 同一档防护理解，doctor 与每次调用都会明示。
 //
 // ⚠️ 不能给同一个引擎套两层沙箱：两边在 macOS 上都是 seatbelt，嵌套会让 Bash
 // 整个失效（sandbox_apply: Operation not permitted，连 echo 都跑不了），
@@ -109,6 +115,11 @@ func (r *Runner) Run(ctx context.Context, kind Kind, prompt string) (Usage, erro
 			// 无外层沙箱等于无防护
 			return Usage{}, err
 		}
+		// codex 外层沙箱弱于 claude（无网络隔离、~/.codex 豁免），每次调用留一行，
+		// 不让「能跑」被读成「一样安全」。
+		if r.Out != nil {
+			fmt.Fprintln(r.Out, "  ⚠ codex 外层沙箱弱于 claude 方案：无网络隔离、~/.codex 可读，边界见 engine 包注释")
+		}
 		argv := append(wrap, "codex", "exec",
 			"-m", r.Cfg.Get("CODEX_MODEL", "gpt-5.6-luna"), "-C", r.Root,
 			// 自带那层关掉，避免与外层沙箱套娃
@@ -183,8 +194,7 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 	return l.w.Write(p)
 }
 
-// childEnv 给引擎子进程的环境：继承自己的，但把 ANTHROPIC_* 与 CLAUDE* 全部剔掉，
-// 再加上调用方显式给的那几条。
+// childEnv 给引擎子进程的环境：白名单继承，再加上调用方显式给的那几条。
 //
 // 调度器继承的是启动它的那个进程的环境，而那可能是一个 Claude Code 会话：2026-10-19 从
 // 会话里重启调度器之后，CLAUDE_CODE_EFFORT_LEVEL=max、CLAUDECODE=1、CLAUDE_CODE_CHILD_SESSION=1
@@ -192,20 +202,38 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 // （69k / 86k），跑了 17 分钟，而正常那档是 35%。效果上等于有人偷偷把推理档位拧到最大。
 // 反过来也一样：谁的 shell 里要是 export 了 ANTHROPIC_API_KEY 或 ANTHROPIC_BASE_URL，
 // 订阅那次就会被它劫走（CLI 明说 API key 优先于登录态），甚至把登录态发往别的端点。
-// 所以引擎的环境只认两样：自己注入的（api 的端点与令牌），和与这两家无关的其他变量。
-// CLAUDE_CONFIG_DIR 留着：它指的是登录态在哪，拿掉会把认证掐断。
+//
+// ⚠️ 2026-12 评审后从「黑名单」改「白名单」：以前只剔 ANTHROPIC_* 与 CLAUDE*，
+// 调度器 shell 里导出的 OPENAI_API_KEY / AWS_SECRET_ACCESS_KEY / 任意 *_TOKEN
+// 会原样进引擎进程，模型 Bash 一条 env 就能读走并写进报告。白名单只放引擎
+// 真的需要的：家目录与路径、时区语言、代理与证书、NEWSDESK_*、以及登录态
+// 位置 CLAUDE_CONFIG_DIR（拿掉会把认证掐断——它本身只是个路径）。
+var childEnvExact = map[string]bool{
+	"HOME": true, "PATH": true, "TZ": true, "LANG": true, "LANGUAGE": true,
+	"TERM": true, "TMPDIR": true, "USER": true, "LOGNAME": true, "SHELL": true,
+	"CLAUDE_CONFIG_DIR": true,
+	"NEWSDESK_ROOT":     true, "NEWSDESK_CONFIG": true,
+	"HTTP_PROXY": true, "HTTPS_PROXY": true, "ALL_PROXY": true, "NO_PROXY": true,
+	"http_proxy": true, "https_proxy": true, "all_proxy": true, "no_proxy": true,
+	"SSL_CERT_FILE": true, "SSL_CERT_DIR": true,
+	"REQUESTS_CA_BUNDLE": true, "CURL_CA_BUNDLE": true, "NODE_EXTRA_CA_CERTS": true,
+	"GIT_SSL_CAINFO": true,
+}
+
+func childEnvKeep(k string) bool {
+	if childEnvExact[k] {
+		return true
+	}
+	return strings.HasPrefix(k, "LC_") || strings.HasPrefix(k, "XDG_")
+}
+
 func childEnv(extra []string) []string {
 	var env []string
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
-		if k == "CLAUDE_CONFIG_DIR" {
+		if childEnvKeep(k) {
 			env = append(env, kv)
-			continue
 		}
-		if strings.HasPrefix(k, "ANTHROPIC_") || strings.HasPrefix(k, "CLAUDE") {
-			continue
-		}
-		env = append(env, kv)
 	}
 	return append(env, extra...)
 }

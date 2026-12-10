@@ -150,6 +150,10 @@ func Analyze(ctx context.Context, t task.Task, date string, cfg *config.Config,
 		ring := &ringBuffer{max: 16 << 10}
 		r := &engine.Runner{Home: home, Root: root, Cfg: cfg, Out: io.MultiWriter(out, ring)}
 
+		// 开始时刻先记下：成功判据要认「这次写出来的」，不是「目录里躺着一份」。
+		// 上一 attempt 的半成品、Trending 的早间草稿都在目录里，只看存在的话
+		// 这次（甚至兜底那次）没写文件也会被判成功，归因全错。
+		attemptStart := time.Now()
 		runCtx, cancel := context.WithTimeout(ctx, time.Duration(task.TaskTimeoutMin)*time.Minute)
 		u, err := r.Run(runCtx, kind, prompt)
 		cancel()
@@ -157,8 +161,8 @@ func Analyze(ctx context.Context, t task.Task, date string, cfg *config.Config,
 
 		if err == nil {
 			// 引擎退出码为 0 不等于报告写出来了：模型可能「完成」了但没落盘。
-			// 只认文件，不认退出码。
-			if _, ok := ReportPath(root, date, t); ok {
+			// 只认这次尝试开始后写入的文件，不认退出码、也不认旧文件。
+			if _, ok := ReportPathSince(root, date, t, attemptStart.Add(-2*time.Second)); ok {
 				res.Failure = ""
 				res.FellBack = kind != primary
 				return res, nil
@@ -192,14 +196,29 @@ func Analyze(ctx context.Context, t task.Task, date string, cfg *config.Config,
 
 // ReportPath 找这个任务今天的报告文件，多个候选取最新的那份。
 func ReportPath(root, date string, t task.Task) (string, bool) {
+	return reportPathSince(root, date, t, time.Time{})
+}
+
+// ReportPathSince 同 ReportPath，但只认 since 之后写入的（Analyze 判这次
+// 尝试是否真的产出了报告用）。旧文件冒充本次产出会让失败的引擎「成功」。
+func ReportPathSince(root, date string, t task.Task, since time.Time) (string, bool) {
+	return reportPathSince(root, date, t, since)
+}
+
+func reportPathSince(root, date string, t task.Task, since time.Time) (string, bool) {
 	dir := filepath.Join(root, "reports", date)
 	var best string
 	var bestMod time.Time
 	for _, pat := range t.Files {
 		ms, _ := filepath.Glob(filepath.Join(dir, pat))
 		for _, m := range ms {
-			fi, err := os.Stat(m)
-			if err != nil || fi.Size() == 0 {
+			// 用 Lstat：报告路径被换成符号链接时，Stat 跟着链接读到仓库外的
+			// 文件，宿主侧翻译/建站/发布就成了混淆代理（见 site.reportFile）。
+			fi, err := os.Lstat(m)
+			if err != nil || fi.Size() == 0 || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+				continue
+			}
+			if fi.ModTime().Before(since) {
 				continue
 			}
 			if best == "" || fi.ModTime().After(bestMod) {

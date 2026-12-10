@@ -125,16 +125,31 @@ export function subKey(endpoint: string): string {
   return 'sub:' + b64uEncode(enc.encode(endpoint));
 }
 
+/**
+ * endpoint 字节上限。KV 键最长 512 字节，subKey 把整个 endpoint 做 base64url
+ * 当键：endpoint 超过 378 字节时键必超限，真实 KV 上 put 直接抛错、该设备
+ * 永远订不上（形状合法的订阅以前还能进口到这一关）。真实浏览器 endpoint
+ * 都远短于此。
+ */
+export const MAX_ENDPOINT_BYTES = 378;
+
 /** 收订阅前的校验。公开端点，形状不对的一律拒绝，别把垃圾写进 KV */
 export function validSub(v: unknown): v is Sub {
   const s = v as Sub;
   if (!s || typeof s !== 'object') return false;
-  if (typeof s.endpoint !== 'string' || !s.endpoint.startsWith('https://') || s.endpoint.length > 1024) return false;
+  if (typeof s.endpoint !== 'string' || !s.endpoint.startsWith('https://') ||
+      enc.encode(s.endpoint).length > MAX_ENDPOINT_BYTES) return false;
   for (const k of ['p256dh', 'auth'] as const) {
     if (typeof s[k] !== 'string' || !/^[A-Za-z0-9_-]{16,256}$/.test(s[k])) return false;
   }
-  // p256dh 必须是 65 字节未压缩点，auth 是 16 字节；长度不对后面加密才炸，不如现在拒
-  return b64uDecode(s.p256dh).length === 65 && b64uDecode(s.auth).length === 16;
+  // p256dh 必须是 65 字节未压缩点，auth 是 16 字节；长度不对后面加密才炸，不如现在拒。
+  // 长度 ≡1 (mod 4) 的合法字符集串会让 atob 抛 InvalidCharacterError——
+  // 畸形输入必须折成「不合法」返回 400，不能穿过公开端点抛成 500。
+  try {
+    return b64uDecode(s.p256dh).length === 65 && b64uDecode(s.auth).length === 16;
+  } catch {
+    return false;
+  }
 }
 
 export async function listSubs(env: Env): Promise<{ key: string; sub: Sub }[]> {
@@ -333,12 +348,16 @@ export async function route(request: Request, env: Env, url: URL): Promise<Respo
   if (request.method !== 'POST') return json({ error: 'POST only' }, 405);
   if (!env.PUSH) return json({ error: 'push not configured' }, 503);
 
+  // 先限大小再解析：公开端点上 request.json() 整包解析在任何限制之前，
+  // 一个几十 MB 的身子先吃内存再谈校验，顺序是反的。
+  const rawText = await request.text();
+  if (rawText.length > 8192) return json({ error: 'too large' }, 413);
   let payload: unknown;
-  try { payload = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
+  try { payload = JSON.parse(rawText); } catch { return json({ error: 'bad json' }, 400); }
 
   if (url.pathname === '/push/unsubscribe') {
     const ep = (payload as { endpoint?: string })?.endpoint;
-    if (typeof ep !== 'string') return json({ error: 'bad endpoint' }, 400);
+    if (typeof ep !== 'string' || enc.encode(ep).length > MAX_ENDPOINT_BYTES) return json({ error: 'bad endpoint' }, 400);
     // 先读再删：谁都能调这个端点，拿随便编的 endpoint 刷的话，删除额度（一天 1000 次）
     // 会被白白吃掉；读有十万次
     const k = subKey(ep);

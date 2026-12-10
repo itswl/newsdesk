@@ -51,37 +51,108 @@ var scanExt = map[string]bool{".md": true, ".html": true, ".xml": true, ".json":
 	".txt": true, ".webmanifest": true}
 
 // Scan 扫若干目录。secrets 是配置里的真实值（太短的不要——空值或 none 会命中一切）。
-func Scan(dirs []string, secrets map[string]string) []Hit {
+//
+// 失败关闭：任何文件打不开、读不完、或产出里出现符号链接，都以错误返回，
+// 调用方必须据此拒绝发布。以前这些错误一律静默跳过——等于「没扫」也算通过，
+// 而自检存在的唯一意义就是拦下漏网的凭据。
+func Scan(dirs []string, secrets map[string]string) ([]Hit, error) {
 	var hits []Hit
+	var firstErr error
+	note := func(err error) {
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
 	for _, base := range dirs {
-		_ = filepath.WalkDir(base, func(p string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() || !scanExt[strings.ToLower(filepath.Ext(p))] {
+		err := filepath.WalkDir(base, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				note(fmt.Errorf("走访 %s: %w", p, err))
+				return nil
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				// 产出目录里不该有符号链接：它能指向仓库外任意文件，自检扫的
+				// 是链接本身（空内容）、发布同步跟的却是目标——被链接顶替的
+				// 报告正是最典型的绕过。直接判失败，不跟随解析。
+				note(fmt.Errorf("产出里有符号链接 %s，不扫描链接目标，拒绝发布", p))
+				return nil
+			}
+			if d.IsDir() || !scanExt[strings.ToLower(filepath.Ext(p))] {
 				return nil
 			}
 			f, err := os.Open(p)
 			if err != nil {
+				note(fmt.Errorf("打不开 %s: %w", p, err))
 				return nil
 			}
 			defer f.Close()
-			sc := bufio.NewScanner(f)
-			sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
-			for n := 1; sc.Scan(); n++ {
-				line := sc.Text()
-				for k, v := range secrets {
-					if len(v) >= 12 && strings.Contains(line, v) {
-						hits = append(hits, Hit{p, n, "config 里的 " + k})
-					}
+			// 不用 bufio.Scanner：它有行长上限（以前的 4MiB 上限到顶后整段
+			// 剩余内容都不扫了，而且从不查 Err）。Reader 逐行读任意长，
+			// 超长行再分窗扫（窗口重叠量足够盖住任何凭据的长度）。
+			br := bufio.NewReaderSize(f, 64*1024)
+			for n := 1; ; n++ {
+				line, rerr := br.ReadString('\n')
+				if line != "" {
+					scanLine(&hits, p, n, strings.TrimRight(line, "\r\n"), secrets)
 				}
-				for _, s := range shapes {
-					if s.re.MatchString(line) {
-						hits = append(hits, Hit{p, n, s.name})
+				if rerr != nil {
+					if rerr != io.EOF {
+						note(fmt.Errorf("读 %s: %w", p, rerr))
 					}
+					break
 				}
 			}
 			return nil
 		})
+		if err != nil {
+			note(fmt.Errorf("走访 %s: %w", base, err))
+		}
 	}
-	return hits
+	return hits, firstErr
+}
+
+const longLine = 1 << 20
+
+// scanLine 对一物理行做两遍：原文与「打散后拼接」变体。模型把凭据用零宽字符
+// 或 markdown 强调符打断时，渲染出来仍是可读文本，原文匹配必然落空——第二遍
+// 去掉零宽与强调符再比，命中口径不变（仍只是已知的长凭据与形状）。
+func scanLine(hits *[]Hit, path string, n int, line string, secrets map[string]string) {
+	if len(line) > longLine {
+		const win, overlap = 512 << 10, 4096
+		for off := 0; off < len(line); off += win - overlap {
+			end := min(len(line), off+win)
+			scanText(hits, path, n, line[off:end], secrets)
+			if end == len(line) {
+				break
+			}
+		}
+		return
+	}
+	scanText(hits, path, n, line, secrets)
+	if sq := squash(line); sq != line {
+		scanText(hits, path, n, sq, secrets)
+	}
+}
+
+func scanText(hits *[]Hit, path string, n int, text string, secrets map[string]string) {
+	for k, v := range secrets {
+		if len(v) >= 12 && strings.Contains(text, v) {
+			*hits = append(*hits, Hit{path, n, "config 里的 " + k})
+		}
+	}
+	for _, s := range shapes {
+		if s.re.MatchString(text) {
+			*hits = append(*hits, Hit{path, n, s.name})
+		}
+	}
+}
+
+var zeroWidth = strings.NewReplacer("\u200b", "", "\u200c", "", "\u200d", "", "\ufeff", "")
+
+func squash(line string) string {
+	s := zeroWidth.Replace(line)
+	// markdown 强调/围栏符：去掉后文本不变、渲染结果不变，只影响字面匹配。
+	s = strings.NewReplacer("*", "", "`", "", "~", "").Replace(s)
+	return s
 }
 
 // Report 打印并返回是否有命中。w 是这一档的任务日志；nil 时写标准输出。

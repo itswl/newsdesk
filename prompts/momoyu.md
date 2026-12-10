@@ -13,8 +13,8 @@
   - `persistent_other` 持续在榜但读不出热度值的，按源汇总：`count` 条数、`longest_days` 最长天数、`examples` 在榜最久的
     几条——这些只能说「还在榜上」。`persistent_total` 是两者合计
   - 知乎、微博的前 15 条几乎每天整榜换新，`persistent` 里通常没有它们：这说明话题一天就过去，不是数据缺了
-  - `new_today_count` 今日新出现数 / `dropped_from_prev` 昨天还在、今天掉榜的：只收读得出热度值的，每源取掉榜前最热的
-    几条（知乎、微博各 4 条，其余各 2 条），`dropped_total` 是总数
+  - `new_today_count` 今日新出现数（按**全量条目**算，不限每源前 15）/ `dropped_from_prev` 上一期在、今天不在任何名次的：
+    只收读得出热度值的，每源取掉榜前最热的几条（知乎、微博各 4 条，其余各 2 条），`dropped_total` 是总数
   - `freshness` 各源**比上一期新进几条**：`prev_day` 是拿来比的那一期，`sources` 里每个源的 `new` / `total`
     （`new` 为 null 是上一期没有这个源），`no_new` 是一条新进都没有的源：条目与上一期相同，但热度值
     可能还在变，别写成「内容完全相同」。没有上一期可比时没有这一项

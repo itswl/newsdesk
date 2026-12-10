@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -30,14 +31,16 @@ type BoardItem struct {
 }
 
 type RepoSnap struct {
-	Error       string   `json:"error,omitempty"`
-	Stars       int      `json:"stars,omitempty"`
-	Forks       int      `json:"forks,omitempty"`
-	PushedAt    string   `json:"pushed_at,omitempty"`
-	CreatedAt   string   `json:"created_at,omitempty"`
-	Branch      string   `json:"default_branch,omitempty"`
-	HeadDate    string   `json:"head_date,omitempty"`
-	HeadMsg     string   `json:"head_msg,omitempty"`
+	Error     string `json:"error,omitempty"`
+	Stars     int    `json:"stars,omitempty"`
+	Forks     int    `json:"forks,omitempty"`
+	PushedAt  string `json:"pushed_at,omitempty"`
+	CreatedAt string `json:"created_at,omitempty"`
+	Branch    string `json:"default_branch,omitempty"`
+	HeadDate  string `json:"head_date,omitempty"`
+	HeadMsg   string `json:"head_msg,omitempty"`
+	// HeadKnown HEAD 提交是否成功查到。false = 没查到（限流等），不是「无提交」。
+	HeadKnown   bool     `json:"head_known,omitempty"`
 	LicenseSPDX string   `json:"license_spdx,omitempty"`
 	OpenIssues  int      `json:"open_issues,omitempty"`
 	Subscribers int      `json:"subscribers,omitempty"`
@@ -56,6 +59,10 @@ type Extras struct {
 	LatestTag       string `json:"latest_tag,omitempty"`
 	LatestPublished string `json:"latest_published,omitempty"`
 	LatestDownloads int    `json:"latest_downloads,omitempty"`
+	// Error 这次补充指标为什么没采到（以前出错静默变「0 个 release」，与
+	// 真没 release 长一个样）。Truncated = 翻满上限页仍有更多，计数只是下限。
+	Error     string `json:"error,omitempty"`
+	Truncated bool   `json:"releases_truncated,omitempty"`
 }
 
 type Snapshot struct {
@@ -107,10 +114,15 @@ func Trending(ctx context.Context, c *Client, gh *GitHub, st *store.Store, date,
 	}
 
 	board := parseBoard(string(src))
+	rows := len(reRow.FindAllString(string(src), -1))
 	if len(board) == 0 {
 		// 解析出 0 项当作失败上报，不静默——否则页面改版后这个源会无声消失
-		return fmt.Errorf("页面结构变了：匹配到 %d 个 Box-row 但解析出 0 项",
-			len(reRow.FindAllString(string(src), -1)))
+		return fmt.Errorf("页面结构变了：匹配到 %d 个 Box-row 但解析出 0 项", rows)
+	}
+	if rows >= 10 && len(board)*4 < rows*3 {
+		// 部分缺条同样当失败：小改版（如 h2 与 a 之间多一层元素）会让一半行
+		// 静默消失、名次压缩错位，还报 OK 继续算增量。以前只在 0 条时报错。
+		return fmt.Errorf("页面结构变了：匹配到 %d 个 Box-row 只解析出 %d 项", rows, len(board))
 	}
 	if err := store.WriteJSON(filepath.Join(dd, "page.json"), board, true); err != nil {
 		return err
@@ -167,6 +179,7 @@ func Trending(ctx context.Context, c *Client, gh *GitHub, st *store.Store, date,
 		Errors: []string{}, SkippedRepos: []string{}, SkippedExtras: []string{},
 		BoardExtras: map[string]Extras{}, Repos: map[string]RepoSnap{},
 	}
+	authFails := 0
 	for _, r := range repos {
 		if !authed && gh.Remaining(ctx) <= reserve {
 			snap.SkippedRepos = append(snap.SkippedRepos, r)
@@ -174,14 +187,24 @@ func Trending(ctx context.Context, c *Client, gh *GitHub, st *store.Store, date,
 		}
 		d, err := gh.Repo(ctx, r)
 		if err != nil {
-			snap.Repos[r] = RepoSnap{Error: "repos_404"}
+			// 按状态码记：404 是仓库没了、401 是令牌坏了、5xx 是瞬时故障，
+			// 三种处置完全不同。以前一律 repos_404，瞬时 500 看起来像仓库被删。
+			code := HTTPStatus(err)
+			tag := "repos_error"
+			if code != 0 {
+				tag = fmt.Sprintf("repos_%d", code)
+			}
+			if code == http.StatusUnauthorized {
+				authFails++
+			}
+			snap.Repos[r] = RepoSnap{Error: tag}
 			snap.Errors = append(snap.Errors, r)
 			continue
 		}
-		head, msg := gh.HeadCommit(ctx, r) // 免费，不占 API 预算
+		head, msg, headKnown := gh.HeadCommit(ctx, r) // 免费，不占 API 预算
 		s := RepoSnap{
 			Stars: d.Stars, Forks: d.Forks, PushedAt: d.PushedAt, CreatedAt: d.CreatedAt,
-			Branch: d.Branch, HeadDate: head, HeadMsg: msg,
+			Branch: d.Branch, HeadDate: head, HeadMsg: msg, HeadKnown: headKnown,
 			OpenIssues: d.OpenIssues, Subscribers: d.Subscribers, SizeKB: d.SizeKB,
 			Archived: d.Archived, Topics: d.Topics, Homepage: d.Homepage,
 			DescAPI: d.Description, OwnerType: d.Owner.Type, IsFork: d.Fork,
@@ -190,6 +213,11 @@ func Trending(ctx context.Context, c *Client, gh *GitHub, st *store.Store, date,
 			s.LicenseSPDX = d.License.SPDX
 		}
 		snap.Repos[r] = s
+	}
+	if authFails > 0 {
+		// 令牌非空即按已认证走（不再回落到未认证预算）——令牌过期时每仓 401，
+		// 快照大面积 repos_401 就是信号，明确打出来而不是让它看起来像仓库都没了。
+		fmt.Fprintf(c.w(), "⚠ %d 个仓库返回 401，令牌可能已失效；本期按错误状态记入快照，不自动降级预算\n", authFails)
 	}
 	if n := len(snap.SkippedRepos); n > 0 {
 		fmt.Fprintf(c.w(), "⚠ 预算不足，%d 个仓库未采集\n", n)
@@ -208,8 +236,15 @@ func Trending(ctx context.Context, c *Client, gh *GitHub, st *store.Store, date,
 			snap.SkippedExtras = append(snap.SkippedExtras, x.Repo)
 			continue
 		}
-		rel, err := gh.Releases(ctx, x.Repo)
-		e := Extras{Releases: len(rel)}
+		rel, truncated, err := gh.Releases(ctx, x.Repo)
+		e := Extras{Releases: len(rel), Truncated: truncated}
+		if err != nil {
+			if code := HTTPStatus(err); code != 0 {
+				e.Error = fmt.Sprintf("releases_%d", code)
+			} else {
+				e.Error = "releases_error"
+			}
+		}
 		if err == nil && len(rel) > 0 {
 			for _, r := range rel {
 				for _, a := range r.Assets {
@@ -242,7 +277,7 @@ func Trending(ctx context.Context, c *Client, gh *GitHub, st *store.Store, date,
 	if err := store.WriteJSON(fn, snap, true); err != nil {
 		return err
 	}
-	fmt.Fprintf(c.w(), "快照 %d 项（%d 个 404）-> %s\n", len(snap.Repos), len(snap.Errors), st.RelTo(fn))
+	fmt.Fprintf(c.w(), "快照 %d 项（%d 个错误）-> %s\n", len(snap.Repos), len(snap.Errors), st.RelTo(fn))
 	if snap.WindowHours != nil {
 		fmt.Fprintf(c.w(), "窗口 %.2fh\n", *snap.WindowHours)
 	}
@@ -283,32 +318,42 @@ func num(re *regexp.Regexp, s string) int {
 	return n
 }
 
-// latestSnapshot 找 date 之前最近一份基线，优先 t3（与 16:40 触发对齐），退回 t1。
+// latestSnapshot 找 date 之前最近一份基线：日期优先（离今天最近的那期），
+// 同一天里 t3 优先（与 16:40 触发对齐）。以前是 tier 优先于日期：老 t3 会
+// 压过更新的 t1，TRENDING_TIER=t1 或手工混跑时基线直接跳过最近一期。
 func latestSnapshot(st *store.Store, date string) (string, *Snapshot) {
-	for _, tier := range []string{"t3", "t1"} {
+	type cand struct {
+		day      string
+		tierRank int
+		path     string
+	}
+	var cands []cand
+	for rank, tier := range []string{"t3", "t1"} {
 		hits, _ := filepath.Glob(filepath.Join(st.Root, "data", "trending", "*", "snap_"+tier+".json"))
-		best := ""
-		bestDay := ""
 		for _, f := range hits {
 			day := filepath.Base(filepath.Dir(f))
 			if !reDateDir.MatchString(day) || day >= date {
 				continue
 			}
-			if day > bestDay {
-				best, bestDay = f, day
-			}
+			cands = append(cands, cand{day, rank, f})
 		}
-		if best != "" {
-			raw, err := os.ReadFile(best)
-			if err != nil {
-				continue
-			}
-			var s Snapshot
-			if json.Unmarshal(raw, &s) != nil {
-				continue
-			}
-			return best, &s
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].day != cands[j].day {
+			return cands[i].day > cands[j].day
 		}
+		return cands[i].tierRank < cands[j].tierRank
+	})
+	for _, c := range cands {
+		raw, err := os.ReadFile(c.path)
+		if err != nil {
+			continue
+		}
+		var s Snapshot
+		if json.Unmarshal(raw, &s) != nil {
+			continue
+		}
+		return c.path, &s
 	}
 	return "", nil
 }

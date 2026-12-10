@@ -5,12 +5,11 @@
 
 （下面路径里的日期由执行器代入，已是今天的真实目录，直接用即可。）
 - `data/trending/<今天>/page.json` —— 今日榜单（rank / repo / lang / desc / stars / forks / stars_today_page）
-- `data/trending/<今天>/snap_t3.json` —— 今日 API 快照，含 `_baseline_file`、`_baseline_ts`、`_window_hours`
-- 基线快照的相对路径写在 `_baseline_file` 里，直接读它算增量
+- `data/trending/<今天>/snap_<档次>.json` —— 今日 API 快照（档次默认 t3，文件名以该目录下实际存在的 `snap_*.json` 为准），含 `_baseline_file`、`_baseline_ts`、`_window_hours`
+- 基线快照的相对路径写在 `_baseline_file` 里，直接读它算增量（基线按日期选最近一期，同一天优先 t3）
 - `data/trending/<今天>/history.json` —— **跨期比对，回看 7 期榜单**：每个项目的 `boards_seen`
-  在榜期数（窗内出现的期数，含今天）、`rank_history` 名次轨迹（窗内每期一条，与
-  `boards_seen` 一一对应）、`returning` 是否掉榜后回归，以及 `dropped_from_prev`
-- `snap_t3.json` 的 `board_extras` 字段已预先采集好榜单项目的补充指标：`releases`、`asset_downloads_total`、`latest_tag`、`latest_downloads`
+  在榜期数（窗内出现的期数，含今天）、`rank_history` 名次轨迹（**窗内历史期**每期一条，不含今天，所以通常比 `boards_seen` 少一条；合计今日那期才是完整轨迹）、`returning` 是否掉榜后回归，以及 `dropped_from_prev`
+- 今日快照的 `board_extras` 字段已预先采集好榜单项目的补充指标：`releases`、`asset_downloads_total`、`latest_tag`、`latest_downloads`。带 `releases_truncated` 的是翻满 5 页仍有更多，`releases` 与下载量只是下限；带 `error` 的是这项没采到，不要写成 0。仓库的 `head_known` 为 false 表示 HEAD 提交没查到（限流等），不是「无提交」
 - **`board_extras` 里没有 `total_commits_approx` 和 `first_commit`，这是有意的**：两个字段都要按仓库额外调用 GitHub 接口，会挤破 60 次/小时的预算。**它们的缺失不算方法论缺口，不要写进「数据核查」里**。
 
 **分析层没有网络也没有任何凭据**，所有数据都已在上述文件里。需要而数据里没有的，直接写「本期未采集」，不要尝试联网或调用外部命令获取。
@@ -19,7 +18,7 @@
 `_skipped_repos` 是预算不足未采到的仓库，`_skipped_extras` 是未采到下载量的项目。
 **这两项非空时必须在数据核查一节说明覆盖缺口**——否则读者会把「没数据」当成「没问题」。
 
-**16:40 触发意味着窗口天然对齐**：基线是昨天同一时刻的 t3，窗口应当接近 24.00h。若 `_window_hours` 偏离 24h 超过 ±0.5h，在开头显著标注并说明影响。
+**16:40 触发意味着窗口天然对齐**：基线是昨天同一时刻的那期（默认配置是 t3），窗口应当接近 24.00h。若 `_window_hours` 偏离 24h 超过 ±0.5h，在开头显著标注并说明影响。
 
 ## 硬性约定
 

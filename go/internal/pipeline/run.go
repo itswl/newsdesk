@@ -2,10 +2,14 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/itswl/newsdesk/internal/config"
@@ -14,6 +18,99 @@ import (
 	"github.com/itswl/newsdesk/internal/task"
 	"github.com/itswl/newsdesk/internal/translate"
 )
+
+// 分阶段错误哨兵。调度器靠它们分辨「断网不计失败」适不适用于这次失败：
+// 建站/自检是本地步骤、发布失败重跑整档等于重烧一次模型——三者都不该被
+// 断网探测顺手抹成「不计次数」（见 schedule.loop 的 offline 判定）。
+var (
+	ErrSite    = errors.New("建站失败")
+	ErrLeak    = errors.New("凭据自检失败")
+	ErrPublish = errors.New("发布失败")
+)
+
+// DoneMarkerPath 一档完整跑通（含发布）后由宿主侧写的完成标记。
+//
+// 调度器的对账（schedule.reconcile）认它，不认「报告文件存在」：报告写出后
+// 建站/自检/发布失败时报告也在，按报告对账会把失败翻成成功、永不重试。
+// 标记放在 state/ 而不是 reports/——reports/ 分析层写得进，标记也能伪造。
+func DoneMarkerPath(root, date, key string) string {
+	return filepath.Join(root, "state", "done", date+"-"+key+".ok")
+}
+
+// WriteDoneMarker 落一档的完成标记。
+func WriteDoneMarker(root, date, key string) error {
+	p := DoneMarkerPath(root, date, key)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(p, []byte(time.Now().Format(time.RFC3339)+"\n"), 0o644)
+}
+
+// DoneFresh 完成标记存在且不早于 due（这一档的预定時刻）吗。
+func DoneFresh(root, date, key string, due time.Time) bool {
+	fi, err := os.Lstat(DoneMarkerPath(root, date, key))
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return false
+	}
+	return !fi.ModTime().Before(due)
+}
+
+// MarkAllDone 给所有有报告的（日期，任务）补完成标记。Republish 全站发布
+// 成功后用：它不调模型，但「报告已发布」这件事对当天每一档都成立。
+func MarkAllDone(root string) error {
+	ents, err := os.ReadDir(filepath.Join(root, "reports"))
+	if err != nil {
+		return err
+	}
+	for _, e := range ents {
+		if !e.IsDir() {
+			continue
+		}
+		for _, t := range task.All {
+			if _, ok := ReportPath(root, e.Name(), t); ok {
+				if err := WriteDoneMarker(root, e.Name(), t.Key); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// acquireTaskLock 同一（日期，任务）不允许两个 Run 并发：手动 run 与调度器
+// 撞上时，轻则互踩临时目录与站点目录，重则向同一桶重复发布。锁只在成功
+// 建锁时持有；pid 已死视为残留，接管一次。
+func acquireTaskLock(root, date, key string) (func(), error) {
+	p := filepath.Join(root, "state", fmt.Sprintf("run-%s-%s.lock", date, key))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return nil, err
+	}
+	for try := 0; try < 2; try++ {
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err == nil {
+			fmt.Fprintf(f, "%d\n", os.Getpid())
+			f.Close()
+			return func() {
+				if raw, err := os.ReadFile(p); err == nil &&
+					strings.TrimSpace(string(raw)) == strconv.Itoa(os.Getpid()) {
+					_ = os.Remove(p)
+				}
+			}, nil
+		}
+		if !os.IsExist(err) {
+			return nil, err
+		}
+		pid := 0
+		if raw, rerr := os.ReadFile(p); rerr == nil {
+			pid, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
+		}
+		if pid > 0 && syscall.Kill(pid, 0) == nil {
+			return nil, fmt.Errorf("同一任务已有在跑的进程（pid %d，%s %s），不并发重复跑", pid, date, key)
+		}
+		_ = os.Remove(p) // 持有者已死（或 pid 读不出来）：残留锁，接管
+	}
+	return nil, fmt.Errorf("抢不到 %s %s 的运行锁", date, key)
+}
 
 type Options struct {
 	Root, Home string
@@ -53,6 +150,19 @@ func Run(ctx context.Context, o Options) (res Result, err error) {
 		o.Date = store.Today()
 	}
 	res = Result{Task: o.Task.Key, Date: o.Date}
+
+	// 整档总时限：每引擎的 TaskTimeoutMin 只管单次调用，一档卡住能无限拖。
+	// 调用方已带截止（如测试）就不叠加。
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(task.OverallTimeoutMin)*time.Minute)
+		defer cancel()
+	}
+	unlock, lerr := acquireTaskLock(o.Root, o.Date, o.Task.Key)
+	if lerr != nil {
+		return res, lerr
+	}
+	defer unlock()
 
 	logPath := filepath.Join(o.Root, "logs", fmt.Sprintf("%s-%s.log", o.Date, o.Task.Key))
 	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
@@ -152,7 +262,7 @@ func Run(ctx context.Context, o Options) (res Result, err error) {
 	if err != nil {
 		done()
 		res.Duration = time.Since(start)
-		return res, err
+		return res, fmt.Errorf("%w: %w", ErrSite, err)
 	}
 	dirs := []string{localDir, filepath.Join(o.Root, "reports")}
 	if publicDir != "" && publicDir != localDir {
@@ -161,7 +271,7 @@ func Run(ctx context.Context, o Options) (res Result, err error) {
 	if err := LeakGate(o.Root, o.Cfg, out, dirs...); err != nil {
 		done()
 		res.Duration = time.Since(start)
-		return res, err
+		return res, fmt.Errorf("%w: %w", ErrLeak, err)
 	}
 	done()
 
@@ -169,9 +279,16 @@ func Run(ctx context.Context, o Options) (res Result, err error) {
 	if err := Publish(ctx, o.Root, publicDir, o.Cfg, o.DryPublish, out); err != nil {
 		done()
 		res.Duration = time.Since(start)
-		return res, fmt.Errorf("发布失败: %w", err)
+		return res, fmt.Errorf("%w: %w", ErrPublish, err)
 	}
 	done()
+	if !o.DryPublish {
+		// 完整跑通才落完成标记——调度器对账认它，不认报告文件存在。
+		// dry-run 不写：那次明确没真发布，写了会让调度器跳过真跑。
+		if merr := WriteDoneMarker(o.Root, o.Date, o.Task.Key); merr != nil {
+			fmt.Fprintf(out, "  ⚠ 完成标记写入失败（对账可能重跑这一档）：%v\n", merr)
+		}
+	}
 
 	res.Duration = time.Since(start)
 	fmt.Fprintf(out, "===== %s %s 完成，用时 %s =====\n",

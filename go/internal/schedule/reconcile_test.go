@@ -31,6 +31,23 @@ func report(t *testing.T, root, day, name string, at time.Time) {
 	}
 }
 
+// markDone 写一份 pipeline 的完成标记（整档含发布跑通后才有）。
+// 对账认它、不认报告文件存在——见 reconcile 的注释。
+func markDone(t *testing.T, root, day, key string, at time.Time) {
+	t.Helper()
+	dir := filepath.Join(root, "state", "done")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, day+"-"+key+".ok")
+	if err := os.WriteFile(p, []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(p, at, at); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // 被中断过的档会留下一条失败记录。产出明明已经有了，照着那条记录重跑等于
 // 白烧一次模型调用，还会覆盖掉好的报告。
 func TestReconcileClearsStaleFailureWhenArtifactExists(t *testing.T) {
@@ -38,6 +55,7 @@ func TestReconcileClearsStaleFailureWhenArtifactExists(t *testing.T) {
 	now := at("2026-09-17 10:30")
 	ai, _ := task.Find("ai") // 06:30
 	report(t, root, "2026-09-17", "ai-news.md", at("2026-09-17 10:11"))
+	markDone(t, root, "2026-09-17", "ai", at("2026-09-17 10:12"))
 
 	st := &State{Tasks: map[string]TaskState{
 		"ai": {Date: "2026-09-17", Status: "failed", Attempts: 1, Reason: "已取消"},
@@ -60,6 +78,7 @@ func TestReconcilePicksUpManualRun(t *testing.T) {
 	now := at("2026-09-17 12:00")
 	douban, _ := task.Find("douban") // 11:35
 	report(t, root, "2026-09-17", "douban.md", at("2026-09-17 11:50"))
+	markDone(t, root, "2026-09-17", "douban", at("2026-09-17 11:55"))
 
 	st := &State{Tasks: map[string]TaskState{}}
 	if !l.reconcile(douban, now, st) {
@@ -97,6 +116,26 @@ func TestReconcileNoArtifactIsNoop(t *testing.T) {
 	}
 	if len(st.Tasks) != 0 {
 		t.Fatalf("不该凭空写状态：%+v", st.Tasks)
+	}
+}
+
+// ⚠️ 报告在、整档却没跑完（建站/发布失败）时，对账绝不能翻绿。
+// 以前按报告存在对账，发布失败被静默吞掉、status 全绿而线上停在旧站。
+func TestReconcileDoesNotFlipFailureWithoutDoneMarker(t *testing.T) {
+	l, root := loopOn(t)
+	now := at("2026-09-17 10:30")
+	ai, _ := task.Find("ai") // 06:30
+	report(t, root, "2026-09-17", "ai-news.md", at("2026-09-17 10:11"))
+	// 没有 markDone：分析做了、发布没成。
+
+	st := &State{Tasks: map[string]TaskState{
+		"ai": {Date: "2026-09-17", Status: "failed", Attempts: 1, Reason: "发布失败"},
+	}}
+	if l.reconcile(ai, now, st) {
+		t.Fatal("没有完成标记不该按产出校正为成功")
+	}
+	if got := st.Tasks["ai"]; got.Status != "failed" {
+		t.Fatalf("失败记录被翻了：%+v", got)
 	}
 }
 

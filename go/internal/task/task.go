@@ -61,7 +61,12 @@ const (
 	UsageWindowHours  = 5.0 // 用量窗口长度。换计费方式就改这里，时间表会跟着被校验
 	SlotEdgeMarginMin = 5   // 额外余量，防止卡在窗口边界上
 	CatchupMarginMin  = 30  // 补跑截止点 = 下一档开始前这么多分钟
-	TaskTimeoutMin    = 30  // 单任务上限
+	TaskTimeoutMin    = 30  // 单引擎一次调用的上限（主引擎一份、兜底各一份）
+	// OverallTimeoutMin 整档（含采集、双引擎、翻译、建站、发布）的总上限。
+	// 以前只有每引擎一份超时、整档没有总截止：卡住的一档能把后面几档拖过
+	// 补跑截止点，挤进下一档的用量窗口，心跳却照常跳动，看起来不像故障。
+	// 取值容得下「主 30m + 兜底 30m + 其余步骤」，但远小于最短档间隔。
+	OverallTimeoutMin = 90
 )
 
 func Find(key string) (Task, bool) {
@@ -81,13 +86,25 @@ func Keys() []string {
 	return out
 }
 
+// MinutesOf 时刻（HH:MM）的当日分钟数。格式认不出来返回 -1。
+//
+// ⚠️ 必须先解析成分钟数再排序/比较：按字符串字典序排的话 "6:30" 会排到
+// "21:45" 后面，最后一档的「下一档」算成当天 06:30，补跑截止点落到当天
+// 06:00，该档到点即被判错过、永远不运行——而且不报错。Validate 里有格式校验，
+// 这里只是不再让字典序决定语义。
+func MinutesOf(at string) int {
+	t, err := time.Parse("15:04", at)
+	if err != nil {
+		return -1
+	}
+	return t.Hour()*60 + t.Minute()
+}
+
 // Gaps 相邻两档的间隔（小时），含跨日那一段。
 func Gaps() []float64 {
 	mins := make([]int, len(All))
 	for i, t := range All {
-		var h, m int
-		fmt.Sscanf(t.At, "%d:%d", &h, &m)
-		mins[i] = h*60 + m
+		mins[i] = MinutesOf(t.At)
 	}
 	sort.Ints(mins)
 	out := make([]float64, len(mins))
@@ -106,6 +123,15 @@ func Validate() []string {
 	need := UsageWindowHours + float64(SlotEdgeMarginMin)/60
 	gaps := Gaps()
 	var problems []string
+	// 时刻格式必须零填充 HH:MM 且能解析：字典序排序依赖它，写成 "6:30" 会让
+	// 补跑截止点整体算错（见 MinutesOf）。这正是 Validate 该拦的静默失效。
+	for _, t := range All {
+		mt := MinutesOf(t.At)
+		if mt < 0 || fmt.Sprintf("%02d:%02d", mt/60, mt%60) != t.At {
+			problems = append(problems,
+				fmt.Sprintf("任务 %s 的时刻 %q 不是零填充的 HH:MM", t.Key, t.At))
+		}
+	}
 	min := gaps[0]
 	for _, g := range gaps {
 		if g < min {
@@ -124,28 +150,41 @@ func Validate() []string {
 		problems = append(problems, fmt.Sprintf(
 			"单任务超时 %d 分钟 ≥ 最小间隔 %.2fh，超时任务会压到下一档", TaskTimeoutMin, min))
 	}
+	if float64(OverallTimeoutMin)/60 >= min {
+		problems = append(problems, fmt.Sprintf(
+			"整档总超时 %d 分钟 ≥ 最小间隔 %.2fh，卡住的一档会压到下一档", OverallTimeoutMin, min))
+	}
 	return problems
 }
 
 // DueAt 某一天里这一档的触发时刻。
 func (t Task) DueAt(day time.Time) time.Time {
-	var h, m int
-	fmt.Sscanf(t.At, "%d:%d", &h, &m)
-	return time.Date(day.Year(), day.Month(), day.Day(), h, m, 0, 0, day.Location())
+	mt := MinutesOf(t.At)
+	if mt < 0 {
+		mt = 0
+	}
+	return time.Date(day.Year(), day.Month(), day.Day(), mt/60, mt%60, 0, 0, day.Location())
 }
 
 // NextSlotAfter 时间表里紧跟其后的那一档；已是当天最后一档则取次日第一档。
 // 算错会让最后一档的补跑窗口变成负数，结果是它永远立刻被判超时跳过。
+//
+// 按分钟数排序，不按字符串字典序（见 MinutesOf）。
 func NextSlotAfter(at string, day time.Time) time.Time {
-	times := make([]string, len(All))
-	for i, t := range All {
-		times[i] = t.At
+	type slot struct {
+		at string
+		m  int
 	}
-	sort.Strings(times)
-	for _, s := range times {
-		if s > at {
-			return Task{At: s}.DueAt(day)
+	slots := make([]slot, len(All))
+	for i, t := range All {
+		slots[i] = slot{t.At, MinutesOf(t.At)}
+	}
+	sort.Slice(slots, func(i, j int) bool { return slots[i].m < slots[j].m })
+	here := MinutesOf(at)
+	for _, s := range slots {
+		if s.m > here {
+			return Task{At: s.at}.DueAt(day)
 		}
 	}
-	return Task{At: times[0]}.DueAt(day.AddDate(0, 0, 1))
+	return Task{At: slots[0].at}.DueAt(day.AddDate(0, 0, 1))
 }
