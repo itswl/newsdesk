@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -111,12 +112,42 @@ type Release struct {
 	} `json:"assets"`
 }
 
-func (g *GitHub) Releases(ctx context.Context, repo string) ([]Release, error) {
-	var rs []Release
-	if _, err := g.api(ctx, "repos/"+repo+"/releases?per_page=100", &rs); err != nil {
-		return nil, err
+// releasesMaxPages 翻页上限（5 页 = 500 个 release）。以前只取第一页却把
+// len 当总量：>100 个 release 的仓库计数与总下载量被系统性低报。翻满上限
+// 仍有下一页时 truncated=true（由调用方写进快照标记，不冒充总量）。
+const releasesMaxPages = 5
+
+func (g *GitHub) Releases(ctx context.Context, repo string) ([]Release, bool, error) {
+	var all []Release
+	for page := 1; page <= releasesMaxPages; page++ {
+		var rs []Release
+		path := fmt.Sprintf("repos/%s/releases?per_page=100&page=%d", repo, page)
+		if _, err := g.api(ctx, path, &rs); err != nil {
+			return all, false, err
+		}
+		all = append(all, rs...)
+		if len(rs) < 100 {
+			return all, false, nil
+		}
 	}
-	return rs, nil
+	return all, true, nil
+}
+
+var reHTTPStatus = regexp.MustCompile(`HTTP (\d{3})`)
+
+// HTTPStatus 从错误里抽 HTTP 状态码（GetWithHeaders 的错误文案带它）。
+// 抽不到返回 0。调用方据此把错误分开记（404 是仓库没了，401 是令牌坏了，
+// 500 是瞬时故障——以前一律记 repos_404，三种处置完全不同却长一个样）。
+func HTTPStatus(err error) int {
+	if err == nil {
+		return 0
+	}
+	m := reHTTPStatus.FindStringSubmatch(err.Error())
+	if m == nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(m[1])
+	return n
 }
 
 type atomFeed struct {
@@ -135,21 +166,22 @@ var reSpaces = regexp.MustCompile(`\s+`)
 //
 // ⚠️ 停更必须读 HEAD 而不是 pushed_at：后者会被 fork 推送、tag、CI 刷新，
 // 会掩盖真实停更。两者差值大的要单列。
-func (g *GitHub) HeadCommit(ctx context.Context, repo string) (date, msg string) {
+//
+// known 区分「查到了、最近提交是这个时刻」与「没查到（被限流/网络问题）」：
+// 以前两种都返回空，模型把「没查到」写成「无提交/停更」，结论完全反了。
+func (g *GitHub) HeadCommit(ctx context.Context, repo string) (date, msg string, known bool) {
 	body, err := g.c.Get(ctx, "https://github.com/"+repo+"/commits.atom", nil)
 	if err != nil {
-		return "", ""
+		return "", "", false
 	}
 	var f atomFeed
 	if err := xml.Unmarshal(body, &f); err != nil || len(f.Entries) == 0 {
-		return "", ""
+		return "", "", false
 	}
 	e := f.Entries[0]
 	t := strings.TrimSpace(reSpaces.ReplaceAllString(e.Title, " "))
-	if len(t) > 120 {
-		t = t[:120]
-	}
-	return e.Updated, t
+	t = truncate(t, 120) // 按 rune 截断：按字节切会切坏 UTF-8
+	return e.Updated, t, true
 }
 
 var _ = time.Now

@@ -115,8 +115,8 @@ npx wrangler deploy
 ## 开发
 
 ```bash
-make test     # Go 110 + TS 34
-make check    # 加上 fmt / vet / tsc
+make test     # Go + TS 两套测试
+make check    # 加上 fmt 检查 / vet / tsc
 ```
 
 改动前先读 [AGENTS.md](AGENTS.md)——里面是每一条约束背后的原因，以及踩过的坑。

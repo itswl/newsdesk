@@ -238,6 +238,11 @@ func (c *Client) Sync(ctx context.Context, dir string, o SyncOpts) (SyncStat, er
 		if err != nil {
 			return err
 		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			// 同步跟随链接会把仓库外任意文件的内容传进桶（reports/ 里被
+			// 陷害的符号链接是最短路径）。整棵同步拒绝，不跳过单个文件。
+			return fmt.Errorf("符号链接 %s：拒绝跟随同步（目标可能在同步目录之外）", p)
+		}
 		if fi.IsDir() {
 			if strings.HasPrefix(fi.Name(), ".") && p != dir {
 				return filepath.SkipDir

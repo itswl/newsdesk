@@ -94,6 +94,11 @@ func Douban(ctx context.Context, c *Client, st *store.Store, date string, o Doub
 		return err
 	}
 	fmt.Fprintf(c.w(), "成功 %d，失败 %d -> %s\n", len(meta.OK), len(meta.Failed), st.RelTo(dd))
+	if len(meta.OK) == 0 {
+		// 列表有、详情全挂：继续跑等于产出一期没评分没简介的空壳，并报成功。
+		// 当失败上报（meta 已落盘供排查），让调度重试或告警，而不是静默放行。
+		return fmt.Errorf("详情全部失败（列表 %d 部、成功 0 部），详情接口可能被限流或改版", len(list.Subjects))
+	}
 	return nil
 }
 

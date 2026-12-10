@@ -376,7 +376,11 @@ func (l *Loop) tick(ctx context.Context, st *State) error {
 	// 出错已在里面告警并沿用旧配置，这里不必再管
 	if changed, _ := l.reloadConfig(); changed && l.republish {
 		l.republish = false
+		// 重发布也是长阻塞（建站+自检+发布可达数分钟），同样要旁路心跳，
+		// 否则 status 把活着的调度器误报成「已停止」。
+		stop := l.heartbeatWhile(st, "republish", time.Minute)
 		l.republishSite(ctx)
+		stop()
 	}
 	now := time.Now()
 	l.flushAlerts(now)
@@ -394,13 +398,17 @@ func (l *Loop) tick(ctx context.Context, st *State) error {
 		case ActWait:
 			continue
 		case ActMiss:
+			day := d.Day
+			if day == "" {
+				day = now.Format("2006-01-02")
+			}
 			l.logf("[%s] %s", t.Key, d.Reason)
-			st.Tasks[t.Key] = TaskState{Date: now.Format("2006-01-02"), Status: "skipped",
+			st.Tasks[t.Key] = TaskState{Date: day, Status: "skipped",
 				Reason: d.Reason, Finished: now.Format(time.RFC3339), LateHours: d.Late.Hours()}
 			if err := st.Save(l.statePath); err != nil {
 				return err
 			}
-			l.alert("newsdesk 错过一档", fmt.Sprintf("任务 %s（预定 %s）%s", t.Key, t.At, d.Reason))
+			l.alert("newsdesk 错过一档", fmt.Sprintf("任务 %s（%s 预定 %s）%s", t.Key, day, t.At, d.Reason))
 		case ActRun:
 			l.logf("[%s] %s，开始", t.Key, d.Reason)
 			l.runOne(ctx, t, d, st, now)
@@ -411,40 +419,71 @@ func (l *Loop) tick(ctx context.Context, st *State) error {
 	return l.health(st, nil)
 }
 
-// reconcile 用产出校正调度状态，返回 true 表示这一档已经有今天的报告、不必再跑。
+// reconcile 用产出校正调度状态，返回 true 表示这一档已经完整跑完、不必再跑。
 //
-// ⚠️ 判据是「报告的生成时刻不早于这一档的预定时刻」，不是「今天有这个文件」。
-// Trending 那一档有早间草稿：文件在、但那是上一轮的产物，16:40 的正式那次
-// 仍然要跑。只看文件存在会把它整档跳过，而且不报错。
+// ⚠️ 判据是 pipeline 落的**完成标记**（整档含建站/自检/发布都过了才写、
+// 且不早于这一档的预定时刻），不是「今天有报告文件」。
+// 以前按报告存在+mtime 对账：报告在分析那步就写出来了，建站/发布挂掉时
+// 对账把 failed 翻成 ok，发布失败被静默吞掉、status 全绿而线上停在旧站。
+// 另一层：只看文件存在会被 Trending 的早间草稿骗过、整档跳过且不报错。
+//
+// 今天还没到点时顺带对昨天的档对一次账（跨午夜补跑窗口内）：昨天手动跑完
+// 的那一档标记还在，校正后 Decide 就不会凌晨再跑一遍。
 func (l *Loop) reconcile(t task.Task, now time.Time, st *State) bool {
-	day := now.Format("2006-01-02")
-	if cur := st.Tasks[t.Key]; cur.Date == day && cur.Status == "ok" {
+	today := now.Format("2006-01-02")
+	if cur := st.Tasks[t.Key]; cur.Date == today && cur.Status == "ok" {
 		return true
 	}
-	p, ok := pipeline.ReportPath(l.Root, day, t)
-	if !ok {
-		return false
+	days := []time.Time{now}
+	if now.Before(t.DueAt(now)) {
+		days = append(days, now.AddDate(0, 0, -1))
 	}
-	fi, err := os.Stat(p)
-	if err != nil || fi.ModTime().Before(t.DueAt(now)) {
-		return false
+	for _, dayTime := range days {
+		day := dayTime.Format("2006-01-02")
+		if cur := st.Tasks[t.Key]; cur.Date == day && cur.Status == "ok" {
+			if day == today {
+				return true
+			}
+			continue
+		}
+		due := t.DueAt(dayTime)
+		if !pipeline.DoneFresh(l.Root, day, t.Key, due) {
+			continue
+		}
+		if _, ok := pipeline.ReportPath(l.Root, day, t); !ok {
+			continue // 标记在但报告没了：不认，宁可重跑也不要绿着说完成
+		}
+		prev := st.Tasks[t.Key]
+		finished := due
+		if fi, err := os.Stat(pipeline.DoneMarkerPath(l.Root, day, t.Key)); err == nil {
+			finished = fi.ModTime()
+		}
+		// 只继承**同一天**那次的标记：跨天继承会把昨天无限制跑出来的标签贴到今天的
+		// 报告上，那比不标更糟——一份普通跑出来的报告被永久标成「危险模式跑的」。
+		// 归因字段（兜底段、用量）同理只在同一天才有意义，校正时原样留住，
+		// 不再把它们吞掉——事后要能回答「这一份是谁、怎么跑出来的」。
+		ns := TaskState{
+			Date: day, Status: "ok", Engine: prev.Engine, Attempts: prev.Attempts,
+			Finished: finished.Format(time.RFC3339),
+			Reason:   "按完成标记校正（" + reconcileWhy(prev, day) + "）",
+		}
+		if prev.Date == day {
+			ns.Danger = prev.Danger
+			ns.Fallback, ns.FallbackWhy = prev.Fallback, prev.FallbackWhy
+			ns.Usage, ns.Translate = prev.Usage, prev.Translate
+			ns.LastAttempt = prev.LastAttempt
+		}
+		st.Tasks[t.Key] = ns
+		l.logf("[%s] %s 已有完整产出（标记于 %s），按产出校正为已完成，不再重跑",
+			t.Key, day, finished.Format("15:04"))
+		if err := st.Save(l.statePath); err != nil {
+			l.logf("!! 状态保存失败：%v", err)
+		}
+		if day == today {
+			return true
+		}
 	}
-	prev := st.Tasks[t.Key]
-	// 只继承**同一天**那次的标记：跨天继承会把昨天无限制跑出来的标签贴到今天的
-	// 报告上，那比不标更糟——一份普通跑出来的报告被永久标成「危险模式跑的」。
-	danger := prev.Danger && prev.Date == day
-	st.Tasks[t.Key] = TaskState{
-		Date: day, Status: "ok", Engine: prev.Engine, Attempts: prev.Attempts,
-		Danger:   danger,
-		Finished: fi.ModTime().Format(time.RFC3339),
-		Reason:   "按产出校正（" + reconcileWhy(prev, day) + "）",
-	}
-	l.logf("[%s] 今天已有报告（%s），按产出校正为已完成，不再重跑",
-		t.Key, fi.ModTime().Format("15:04"))
-	if err := st.Save(l.statePath); err != nil {
-		l.logf("!! 状态保存失败：%v", err)
-	}
-	return true
+	return false
 }
 
 func reconcileWhy(prev TaskState, day string) string {
@@ -455,7 +494,12 @@ func reconcileWhy(prev TaskState, day string) string {
 }
 
 func (l *Loop) runOne(ctx context.Context, t task.Task, d Decision, st *State, now time.Time) {
-	day := now.Format("2006-01-02")
+	// 跨午夜补跑的是昨天的档：按 Decision.Day 落盘，错过归属日会让今天的
+	// 判定对不上、同一档凌晨再跑一遍。
+	day := d.Day
+	if day == "" {
+		day = now.Format("2006-01-02")
+	}
 	// 任务跑着的时候主循环阻塞在下面这一行，心跳没人写。status 要求「进程活着且
 	// 心跳新于 5 分钟」，一档超过 5 分钟就被报成「已停止」——每天四档各误报一次，
 	// 恰好落在最可能有人去看的那段时间。旁路心跳顺带写明正在跑哪一档、何时开始。
@@ -482,8 +526,17 @@ func (l *Loop) runOne(ctx context.Context, t task.Task, d Decision, st *State, n
 	}
 
 	next, final := AfterRun(st.Tasks[t.Key], day, res.Engine, res.Failure, err, d.Late, end)
-	// 失败时先看本机能不能上网：断网造成的失败不吃重试额度，隔 offlineRetry 再试
-	offline := err != nil && !l.online()
+	// 失败时先看本机能不能上网：断网造成的失败不吃重试额度，隔 offlineRetry 再试。
+	//
+	// ⚠️ 这条只对「可能真是断网」的失败成立，所以要三重收窄：
+	//   - 已终局（配额/余额/凭据/审核、或满次数）不走——那些报错本身证明
+	//     连上了引擎端点，探测站不通只是那三个站不通（白名单网络）；
+	//   - 建站/凭据自检是纯本地步骤，失败与网络无关；
+	//   - 发布失败走 MarkOffline 会把整档重跑一遍（重烧模型），不值。
+	// 无收窄时一次真凭据失效会被放大成数十次双引擎调用且无终局告警。
+	offline := err != nil && !final && !giveUp(res.Failure) &&
+		!errors.Is(err, pipeline.ErrPublish) && !errors.Is(err, pipeline.ErrLeak) &&
+		!errors.Is(err, pipeline.ErrSite) && !l.online()
 	if offline {
 		next, final = MarkOffline(next), false
 	}
@@ -583,13 +636,32 @@ func clock(rfc string) string {
 	return rfc
 }
 
-// audit 日终核对：今天四档里有没有没出报告的。
+// audit 日终核对：四档里有没有没完整跑通的。
 //
 // 这条线只在调度器还活着时才响，覆盖不了「整机不在」——那一层靠站点上的
 // status.json 被外部监控轮询。两条线各管一半，都要有。
+//
+// ⚠️ 两处都对齐 reconcile：
+//   - 判据认完成标记+报告，不只看报告在不在。以前只查 ReportPath 存在，
+//     Trending 有早间草稿时整档没跑它也报「齐全」——正是 AGENTS 点名过的
+//     草稿掩盖，只是 reconcile 修了、这里没修；
+//   - 跨午夜补核昨天。以前只在当日午夜前核对，恰好合盖在核对前、次日开机，
+//     昨天的缺口永远没人核（次日 23:30 只核次日）。st.Audit 记的是「上次核到
+//     哪天」，落后一天就在当天的第一个 tick 把昨天补上。
 func (l *Loop) audit(st *State, now time.Time) {
-	day := now.Format("2006-01-02")
-	if st.Audit == day || now.Format("15:04") < l.auditTime() {
+	yesterday := now.AddDate(0, 0, -1).Format("2006-01-02")
+	if st.Audit != "" && st.Audit < yesterday {
+		l.auditDay(st, now.AddDate(0, 0, -1))
+	}
+	today := now.Format("2006-01-02")
+	if st.Audit < today && now.Format("15:04") >= l.auditTime() {
+		l.auditDay(st, now)
+	}
+}
+
+func (l *Loop) auditDay(st *State, dayTime time.Time) {
+	day := dayTime.Format("2006-01-02")
+	if st.Audit >= day {
 		return
 	}
 	st.Audit = day
@@ -599,12 +671,14 @@ func (l *Loop) audit(st *State, now time.Time) {
 		if s.Date == day && s.Status == "ok" {
 			continue
 		}
-		if _, ok := pipeline.ReportPath(l.Root, day, t); ok {
-			continue // 报告在，状态没跟上，不算缺口
+		if pipeline.DoneFresh(l.Root, day, t.Key, t.DueAt(dayTime)) {
+			if _, ok := pipeline.ReportPath(l.Root, day, t); ok {
+				continue // 完整跑通过，状态没跟上不算缺口
+			}
 		}
 		why := s.Status
 		if s.Date != day {
-			why = "今天没有记录"
+			why = "没有记录"
 		}
 		if s.Reason != "" {
 			why += "：" + s.Reason
@@ -618,28 +692,74 @@ func (l *Loop) audit(st *State, now time.Time) {
 	}
 	l.logf("日终核对：%s 缺 %d 档", day, len(bad))
 	l.alert("newsdesk 日终核对有缺口",
-		fmt.Sprintf("%s 有 %d 档没有产出：\n%s", day, len(bad), strings.Join(bad, "\n")))
+		fmt.Sprintf("%s 有 %d 档没有完整产出：\n%s", day, len(bad), strings.Join(bad, "\n")))
 }
 
 // lock 单实例。两个调度器同时跑会让同一档被跑两遍，而模型调用是有成本的。
+//
+// 建锁用 O_EXCL 原子创建，不再「读 pid→探活→覆盖」：那三步之间另一个实例
+// 能插进来，两边都认为自己是唯一持有者。判断残留文件时还要核对身份——
+// pid 文件在、pid 也活着，不代表活着的还是调度器（pid 被复用给别的进程时，
+// 旧逻辑会把新调度器拒之门外，或在 stop 时对无关进程发信号）。
 func (l *Loop) lock() (func(), error) {
 	p := filepath.Join(l.Root, "state", "scheduler.pid")
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return nil, err
 	}
-	if raw, err := os.ReadFile(p); err == nil {
-		if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
-			// 信号 0 只探测存在性，不真的发信号
-			if err := syscall.Kill(pid, 0); err == nil {
-				return nil, fmt.Errorf("已有调度器在运行（pid %d）。要换一个就先停掉它", pid)
-			}
-			// 进程没了但 pid 文件还在——上次是被强杀的，接管即可
+	mine := strconv.Itoa(os.Getpid()) + "\n"
+	for try := 0; try < 3; try++ {
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err == nil {
+			fmt.Fprint(f, mine)
+			f.Close()
+			return func() {
+				// 只删自己的：接管者写在后面的那份不能被旧持有者删掉
+				if raw, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(raw)) == strings.TrimSpace(mine) {
+					_ = os.Remove(p)
+				}
+			}, nil
 		}
+		if !os.IsExist(err) {
+			return nil, err
+		}
+		if raw, rerr := os.ReadFile(p); rerr == nil {
+			if pid, perr := strconv.Atoi(strings.TrimSpace(string(raw))); perr == nil && pid > 0 && pid != os.Getpid() {
+				// 信号 0 只探测存在性，不真的发信号
+				if syscall.Kill(pid, 0) == nil && LooksLikeScheduler(pid) {
+					return nil, fmt.Errorf("已有调度器在运行（pid %d）。要换一个就先停掉它", pid)
+				}
+			}
+		}
+		_ = os.Remove(p) // 进程没了（或 pid 已被别的程序复用）：残留文件，接管
 	}
-	if err := os.WriteFile(p, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o644); err != nil {
-		return nil, err
+	return nil, fmt.Errorf("抢不到调度器锁 %s", p)
+}
+
+// procCmdline 读 /proc/<pid>/cmdline；没有 /proc（如 macOS）返回 known=false。
+func procCmdline(pid int) (string, bool) {
+	raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
+	if err != nil {
+		return "", false
 	}
-	return func() { _ = os.Remove(p) }, nil
+	return strings.ReplaceAll(string(raw), "\x00", " "), true
+}
+
+// LooksLikeScheduler 这个 pid 看起来像不像 newsdesk 调度进程。
+//
+// /proc 读得到时核对命令行真含 newsdesk 与 schedule：pid 文件残留 + pid 被
+// OS 复用给无关进程时，防住误判存活、误拒启动，以及 stop 误杀。
+// 读不到（无 /proc）时退回旧行为「活着就算」——那只发生在非 Linux 上，
+// pid 文件与本机进程同属，误判窗口小得多。已知不匹配（命令行里根本没有
+// newsdesk）才判否；活着且身份不明时保守判是，宁可拒启动、不可误杀。
+func LooksLikeScheduler(pid int) bool {
+	if syscall.Kill(pid, 0) != nil {
+		return false
+	}
+	cmd, known := procCmdline(pid)
+	if !known {
+		return true
+	}
+	return strings.Contains(cmd, "newsdesk") && strings.Contains(cmd, "schedule")
 }
 
 type prefixWriter struct{ prefix string }

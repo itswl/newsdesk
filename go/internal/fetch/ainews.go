@@ -117,12 +117,16 @@ func AINews(ctx context.Context, c *Client, st *store.Store, date string, o AIOp
 	cutoff := time.Now().Add(-time.Duration(o.Hours) * time.Hour)
 
 	doc := AIDoc{FetchedAt: time.Now().Format(time.RFC3339), WindowHours: o.Hours}
+	// parsedAny：至少一个源真解析出了条目（窗口外也算）。全灭时在末尾报错——
+	// 以前空文档直接当成功，断网全挂会发一期空简报还不进重试。
+	parsedAny := false
 
 	// Anthropic 没有 RSS，单独解析页面
 	if items, err := anthropicNews(ctx, c); err != nil {
 		doc.Sources = append(doc.Sources, aiStat{"Anthropic", "FAIL", 0, 0})
 		fmt.Fprintf(c.w(), "  %-18s 抓取失败: %v\n", "Anthropic", err)
 	} else {
+		parsedAny = parsedAny || len(items) > 0
 		kept := keepFresh(items, cutoff, 0)
 		doc.Items = append(doc.Items, kept...)
 		doc.Sources = append(doc.Sources, aiStat{"Anthropic", "OK", len(items), len(kept)})
@@ -134,6 +138,7 @@ func AINews(ctx context.Context, c *Client, st *store.Store, date string, o AIOp
 		doc.Sources = append(doc.Sources, aiStat{"Qwen", "FAIL", 0, 0})
 		fmt.Fprintf(c.w(), "  %-18s 抓取失败: %v\n", "Qwen", err)
 	} else {
+		parsedAny = parsedAny || len(items) > 0
 		kept := keepFresh(items, cutoff, 0)
 		doc.Items = append(doc.Items, kept...)
 		doc.Sources = append(doc.Sources, aiStat{"Qwen", "OK", len(items), len(kept)})
@@ -150,7 +155,15 @@ func AINews(ctx context.Context, c *Client, st *store.Store, date string, o AIOp
 			fmt.Fprintf(c.w(), "  %-18s 抓取失败: %v\n", f.Name, err)
 			continue
 		}
-		recs := parseFeed(body)
+		recs, err := parseFeed(body)
+		if err != nil {
+			// 200 的 HTML 空壳/改版结构也算失败：以前解析 0 条记 OK，
+			// 静默变成「安静源」，没人发现是抓坏了。
+			doc.Sources = append(doc.Sources, aiStat{f.Name, "FAIL", 0, 0})
+			fmt.Fprintf(c.w(), "  %-18s 解析失败: %v\n", f.Name, err)
+			continue
+		}
+		parsedAny = parsedAny || len(recs) > 0
 		limit := f.Cap
 		if limit == 0 {
 			limit = o.PerFeed
@@ -172,6 +185,7 @@ func AINews(ctx context.Context, c *Client, st *store.Store, date string, o AIOp
 		doc.Sources = append(doc.Sources, aiStat{"HN Algolia", "FAIL", 0, 0})
 		fmt.Fprintf(c.w(), "  HN Algolia 失败: %v\n", err)
 	} else {
+		parsedAny = parsedAny || n > 0
 		doc.Sources = append(doc.Sources, aiStat{"HN Algolia", "OK", n, n})
 		fmt.Fprintf(c.w(), "  %-18s AI 相关 %d\n", "HN Algolia", n)
 	}
@@ -184,6 +198,11 @@ func AINews(ctx context.Context, c *Client, st *store.Store, date string, o AIOp
 		return err
 	}
 	fmt.Fprintf(c.w(), "-> %s/{items.json, digest.txt}  共 %d 条\n", st.RelTo(dd), len(doc.Items))
+	if !parsedAny {
+		// 全部源失败或解析为空：空简报不能当成功。不拦在这里的话下游会说
+		// 「本期无新公告」、调度器不重试——和真安静的那天长得一模一样。
+		return fmt.Errorf("全部 %d 个源都没有解析出任何条目（抓取失败或页面/feed 已改版），拒绝按空简报成功落盘", len(doc.Sources))
+	}
 	return nil
 }
 
@@ -244,7 +263,12 @@ func anthropicNews(ctx context.Context, c *Client) ([]Item, error) {
 // 消失，它混在 15 个源里没人会注意到少了一个；没有日期的条目 keepFresh 一律保留，页面上
 // 二十几条旧闻就会天天被当成窗内新闻交给模型。
 func parseAnthropicNews(body string) ([]Item, error) {
-	out := anthropicCards(body)
+	out, partial := anthropicCards(body)
+	if partial && len(out) > 0 {
+		// 带日期的卡片大多没解析出条目：八成是结构小改了一部分，按成功落盘
+		// 会静默只剩子集。0 条当失败之外，部分缺条同样当失败上报。
+		return nil, fmt.Errorf("只解析出 %d 条、疑似页面部分改版（带日期卡片大多没配上标题链接）", len(out))
+	}
 	if len(out) == 0 {
 		out = anthropicAnchors(body)
 	}
@@ -276,7 +300,9 @@ func titleOf(inner string) string {
 	return plain(h[1])
 }
 
-func anthropicCards(body string) []Item {
+// anthropicCards 返回条目与「是否疑似部分缺条」：带 <time> 的卡片不少、
+// 配上标题链接的却不到一半，就是结构小改了一部分的形状。
+func anthropicCards(body string) ([]Item, bool) {
 	type card struct {
 		at   int
 		html string
@@ -292,11 +318,13 @@ func anthropicCards(body string) []Item {
 
 	seen := map[string]bool{}
 	var out []Item
+	timedCards, yieldedCards := 0, 0
 	for _, cd := range cards {
 		t := reTime.FindStringSubmatch(cd.html)
 		if t == nil {
 			continue
 		}
+		timedCards++
 		anchors := reAnchor.FindAllStringSubmatch(cd.html, -1)
 		for _, a := range anchors {
 			title := titleOf(a[2])
@@ -319,10 +347,12 @@ func anthropicCards(body string) []Item {
 				}
 			}
 			out = append(out, it)
+			yieldedCards++
 			break
 		}
 	}
-	return out
+	partial := timedCards >= 4 && yieldedCards*2 < timedCards
+	return out, partial
 }
 
 // anthropicAnchors 改版前的布局：标题、日期、摘要都在同一个 /news/ 链接里面。
@@ -398,29 +428,47 @@ func parseHFModels(body []byte) ([]Item, error) {
 }
 
 // parseFeed RSS 2.0 与 Atom 通吃。namespace 各家不同，一律按 localname 匹配。
-func parseFeed(body []byte) []Item {
+//
+// 返回 error 的情形（调用方记 FAIL、不能记 OK）：XML 读不下去、解析出 0 条。
+// Atom 的 <link> 按 rel 挑：self 在前时第一个 href 是 feed 本身，拿来当条目
+// 链接会让判重/出处全错。摘要累加所有文本节点（内联标签的文本也要），
+// 字段只在它自己的结束标签处清——任意子元素结束就清会吃掉后半截。
+func parseFeed(body []byte) ([]Item, error) {
 	dec := xml.NewDecoder(strings.NewReader(string(body)))
 	dec.Strict = false
 	dec.CharsetReader = func(_ string, r io.Reader) (io.Reader, error) { return r, nil }
 	var out []Item
 	var cur *Item
 	var field string
+	linkFromHref := false
 	for {
 		tok, err := dec.Token()
 		if err != nil {
-			break
+			if err == io.EOF {
+				break
+			}
+			return nil, fmt.Errorf("feed XML 解析中断: %w", err)
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
 			switch t.Name.Local {
 			case "item", "entry":
 				cur = &Item{}
+				linkFromHref = false
 			case "link":
 				if cur != nil {
+					rel, href := "", ""
 					for _, a := range t.Attr {
-						if a.Name.Local == "href" && cur.Link == "" {
-							cur.Link = strings.TrimSpace(a.Value)
+						if a.Name.Local == "rel" {
+							rel = a.Value
 						}
+						if a.Name.Local == "href" {
+							href = a.Value
+						}
+					}
+					if href != "" && (rel == "" || rel == "alternate") && !linkFromHref {
+						cur.Link = strings.TrimSpace(href)
+						linkFromHref = true
 					}
 				}
 			}
@@ -434,7 +482,7 @@ func parseFeed(body []byte) []Item {
 			case "title":
 				cur.Title += s
 			case "link":
-				if cur.Link == "" {
+				if !linkFromHref {
 					cur.Link += strings.TrimSpace(s)
 				}
 			case "pubDate", "published", "updated":
@@ -442,9 +490,7 @@ func parseFeed(body []byte) []Item {
 					cur.Date = strings.TrimSpace(s)
 				}
 			case "description", "summary", "content":
-				if cur.Summary == "" {
-					cur.Summary += s
-				}
+				cur.Summary += s
 			}
 		case xml.EndElement:
 			if t.Name.Local == "item" || t.Name.Local == "entry" {
@@ -454,21 +500,29 @@ func parseFeed(body []byte) []Item {
 					out = append(out, *cur)
 				}
 				cur = nil
+				linkFromHref = false
 			}
-			field = ""
+			if t.Name.Local == field {
+				field = ""
+			}
 		}
 	}
-	return out
+	if len(out) == 0 {
+		return nil, fmt.Errorf("feed 里解析出 0 条（可能改版，或返回的不是 feed）")
+	}
+	return out, nil
 }
 
 var dateLayouts = []string{
 	time.RFC1123Z, time.RFC1123, time.RFC3339, time.RFC3339Nano,
-	"2006-01-02T15:04:05Z", "Jan 2, 2006", "2006-01-02",
+	time.RFC822, time.RFC822Z, time.RFC850,
+	"2006-01-02T15:04:05Z", "2006-01-02T15:04:05-0700", "2006-01-02 15:04:05 -0700",
+	"Jan 2, 2006", "2006-01-02", "Mon Jan _2 15:04:05 2006",
 }
 
 // normDate 各家日期格式不统一，统一成 ISO；解析不了返回原串并告知失败。
 func normDate(s string) (string, time.Time, bool) {
-	s = strings.TrimSpace(strings.ReplaceAll(s, "GMT", "+0000"))
+	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "GMT", "+0000"), " UTC", " +0000"))
 	if s == "" {
 		return "", time.Time{}, false
 	}

@@ -357,6 +357,7 @@ func TestReconcileDoesNotInheritDangerAcrossDays(t *testing.T) {
 	if err := os.Chtimes(p, now, now); err != nil {
 		t.Fatal(err)
 	}
+	markDone(t, root, day, tk.Key, now)
 
 	// 昨天是危险模式跑的，今天这次是手动跑的
 	st := &State{Tasks: map[string]TaskState{

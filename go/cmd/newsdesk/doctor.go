@@ -172,6 +172,11 @@ func checkEngine(d *doc, kind string, cfg *config.Config, isPrimary bool) {
 		}
 		model := cfg.Get(map[string]string{"claude": "CLAUDE_MODEL", "codex": "CODEX_MODEL"}[kind], "")
 		d.ok("%s引擎 %s（%s）模型 %s%s", role, kind, p, model, via)
+		if kind == "codex" {
+			// codex 的边界弱于 claude（外层 Wrapper 无网络隔离、~/.codex 豁免），
+			// doctor 全绿会让人误以为两档一样安全——显式标出来（软告警，不拦运行）。
+			d.soft("%s引擎 codex：沙箱边界弱于 claude（无网络隔离、自身认证目录可读），按更弱档理解", role)
+		}
 	case "api":
 		if err := cfg.Require("FALLBACK_BASE_URL", "FALLBACK_AUTH_TOKEN", "FALLBACK_MODEL"); err != nil {
 			d.bad("%s引擎 api：%v", role, err)
@@ -184,7 +189,7 @@ func checkEngine(d *doc, kind string, cfg *config.Config, isPrimary bool) {
 		if !claudeSandboxDeps(d, role, kind) {
 			return
 		}
-		d.ok("%s引擎 api → %s（%s）", role, cfg.Get("FALLBACK_BASE_URL", ""), cfg.Get("FALLBACK_MODEL", ""))
+		d.ok("%s引擎 api → %s（%s）", role, hostOf(cfg.Get("FALLBACK_BASE_URL", "")), cfg.Get("FALLBACK_MODEL", ""))
 	default:
 		d.bad("%s引擎 %q 无法识别（可选 claude | codex | api）", role, kind)
 	}
@@ -294,6 +299,22 @@ func checkSandbox(ctx context.Context, d *doc, root string, cfg *config.Config) 
 	if len(exempt) > 0 {
 		d.ok("codex 沙箱按设计放行 %s（它自己的认证，拒掉就登录不了）",
 			strings.Join(exempt, " "))
+	}
+
+	// sandbox-paths.local 逐条校验：相对路径会让规则永远匹配不上（静默无效），
+	// 不存在的路径多半是敲错了。内置清单不存在的路径跳过是因为机器没装那个
+	// 工具；这份是操作者手写给自己的，写错就该被指出来。
+	if extras := sandbox.LocalExtra(root); len(extras) > 0 {
+		for _, p := range extras {
+			if !filepath.IsAbs(p) {
+				d.bad("sandbox-paths.local 里的 %q 不是绝对路径（拒读规则会永远落空，静默无效）", p)
+			} else if _, err := os.Stat(p); err != nil {
+				d.soft("sandbox-paths.local 里的 %s 本机不存在（路径敲错，或工具还没装）", strings.Replace(p, h, "~", 1))
+			}
+		}
+		d.ok("sandbox-paths.local %d 条已校验", len(extras))
+	} else {
+		d.soft("没有 sandbox-paths.local：装了清单外新工具时，它的凭据/会话不在拒绝面内（见 DenyDirs 注释）")
 	}
 
 	// 布尔探针：只看权限位，不读任何内容

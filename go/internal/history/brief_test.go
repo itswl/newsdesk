@@ -21,7 +21,8 @@ func TestJudgeAI(t *testing.T) {
 		NormLink("https://example.com/old"):                "2026-10-01",
 		NormLink("https://news.ycombinator.com/item?id=1"): "2026-10-02",
 	}
-	want := []string{"今日", "背景 · 10-01 已出现", "背景 · 10-02", "今日 · 日期不明", "今日 · 10-02 批次", "背景 · 10-01", "今日"}
+	// 没日期归背景（2026-12 评审改）：判今日会让改版源的整源条目冒充增量。
+	want := []string{"今日", "背景 · 10-01 已出现", "背景 · 10-02", "背景 · 日期不明", "今日 · 10-02 批次", "背景 · 10-01", "今日"}
 	for i, e := range JudgeAI(items, seen, "2026-10-03") {
 		if e.ID != i+1 || e.Tag() != want[i] {
 			t.Errorf("%s：编号 %d、%q，想要 %d、%q", e.Title, e.ID, e.Tag(), i+1, want[i])

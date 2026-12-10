@@ -139,6 +139,10 @@ test('订阅形状校验', () => {
   assert.ok(!validSub({ ...good, auth: b64uEncode(new Uint8Array(12)) }), 'auth 必须 16 字节');
   assert.ok(!validSub({ endpoint: good.endpoint }), '缺字段不收');
   assert.ok(!validSub(null));
+  // 畸形 base64 长度（≡1 mod 4）会让 atob 抛错：必须折成不合法，不穿过公开端点成 500
+  assert.ok(!validSub({ ...good, p256dh: 'A'.repeat(21) }), 'mod4=1 的 p256dh 不收也不抛');
+  // endpoint 太长会让 subKey 超过 KV 512 字节键上限，真实 put 必抛——收的时候就拒
+  assert.ok(!validSub({ ...good, endpoint: 'https://push.example.net/' + 'x'.repeat(400) }), '超长 endpoint 不收');
 });
 
 async function envWithKV(): Promise<{ env: Env; kv: FakeKV }> {
@@ -431,8 +435,17 @@ test('推送服务回一个没完没了的正文：只读开头就停', async ()
 
 test('推送服务不回话：超时算失败，不拖住整轮', async () => {
   const { env } = await envWithKV();
-  const hang = (_u: string, init?: RequestInit) => new Promise<Response>((_, reject) =>
-    init?.signal?.addEventListener('abort', () => reject(init.signal!.reason)));
+  // 假 fetch 永不 resolve，唯一唤醒源是 AbortSignal.timeout 的 abort。
+  // Node 下那根定时器不持有事件循环，envWithKV 之后没有别的句柄时事件循环
+  // 会先排空、runner 把这项判 cancelled（连带下一项）。加一根 ref'd 定时器
+  // 占住循环，abort 时清掉——模拟真实 fetch 的未决 I/O 在运行时里的效果。
+  const hang = (_u: string, init?: RequestInit) => new Promise<Response>((_, reject) => {
+    const keep = setInterval(() => {}, 1000);
+    init?.signal?.addEventListener('abort', () => {
+      clearInterval(keep);
+      reject(init.signal!.reason);
+    });
+  });
   const t0 = Date.now();
   const o = await withFetch(hang, () => sendTo(env, 'sub:x', sub, { title: 't', body: 'b' }, 50));
   assert.equal(o.result, 'fail');

@@ -72,12 +72,33 @@ func Resolve(cfg *config.Config, root string) []Status {
 		}
 		out = append(out, st)
 	}
-	// 默认语言不可用时整站就没有根目录页面了，退回简体
+	// 默认语言不可用时整站就没有根目录页面了，退回简体。
+	// 简体若本就已在列表后段且可用，把它**换到前面**当默认——以前是无条件
+	// 在前面再拼一个简体，Effective 得到 [zh-CN zh-CN]：根语言构建两遍、
+	// hreflang/feed alternate 重复输出。
 	if len(out) == 0 || !out[0].Ready {
-		out = append([]Status{{Lang: i18n.ZhCN, Listed: false, Ready: true, Default: true,
-			Reason: "默认语言不可用，回退到简体"}}, out...)
-		for i := 1; i < len(out); i++ {
-			out[i].Default = false
+		idx := -1
+		for i, s := range out {
+			if s.Lang == i18n.ZhCN && s.Ready {
+				idx = i
+				break
+			}
+		}
+		if idx > 0 {
+			zh := out[idx]
+			zh.Default = true
+			rest := append([]Status{}, out[:idx]...)
+			rest = append(rest, out[idx+1:]...)
+			for i := range rest {
+				rest[i].Default = false
+			}
+			out = append([]Status{zh}, rest...)
+		} else {
+			out = append([]Status{{Lang: i18n.ZhCN, Listed: false, Ready: true, Default: true,
+				Reason: "默认语言不可用，回退到简体"}}, out...)
+			for i := 1; i < len(out); i++ {
+				out[i].Default = false
+			}
 		}
 	}
 	return out
@@ -86,8 +107,10 @@ func Resolve(cfg *config.Config, root string) []Status {
 // Effective 实际要生成的语言，顺序即发布顺序，[0] 是根目录那个。
 func Effective(cfg *config.Config, root string) []i18n.Lang {
 	var out []i18n.Lang
+	seen := map[i18n.Lang]bool{}
 	for _, s := range Resolve(cfg, root) {
-		if s.Ready {
+		if s.Ready && !seen[s.Lang] {
+			seen[s.Lang] = true
 			out = append(out, s.Lang)
 		}
 	}

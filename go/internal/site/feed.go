@@ -119,5 +119,8 @@ func (b *Builder) writeFeed() error {
 // ]]> 这一个序列需要处理——它会提前结束 CDATA 段，把后面的正文当标记解析，
 // 整个 feed 就此损坏。拆成两段是唯一正确的做法，没有转义写法。
 func cdata(s string) string {
+	// 先剥 XML 1.0 非法字符：一个 \x01 就能让整个 feed 被严格解析器拒绝，
+	// 而且静默——订阅者永远等不到更新（正文多为引用文本，不可控）。
+	s = stripIllegalXML(s)
 	return "<![CDATA[" + strings.ReplaceAll(s, "]]>", "]]]]><![CDATA[>") + "]]>"
 }

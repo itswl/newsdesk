@@ -10,8 +10,8 @@
 - `data/douban/<今天>/history.json` —— **跨期比对，回看 7 天**：每部的 `rating_delta`（评分漂移）、
   `count_delta`（评价人数增量）、`since`（最早见到的日期），以及 `entered_since_prev` / `left_since_prev`
 
-取字段：`.rating.value`（缺失显示「暂无」）、`.title`、`.card_subtitle`（年份/地区/类型/导演/主演）、`.pubdate`、`.intro`、`.id`、评价人数。
-可选扩展字段：`durations`、`honor_infos`（榜单排名）、`comment_count`、`trailers`、`is_released`。
+取字段：`.rating.value`（评分，缺失显示「暂无」）、`.rating.count`（**评价数**——报告表格的「评价数」列只能用它）、`.title`、`.card_subtitle`（年份/地区/类型/导演/主演）、`.pubdate`、`.intro`、`.id`。
+⚠️ **`.comment_count` 是短评数，不是评价数**：只有 `.rating.count` 的三到六成，量级接近极易抄错；`history.json` 的 `count_delta` 按 `.rating.count` 算，抄 comment_count 会和它对不上。`rating_delta`/`count_delta` 缺失（字段不在）表示缺失值不参与差值，不要自己拿原始值补算。
 
 ## 输出格式
 

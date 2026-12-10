@@ -53,7 +53,7 @@ func TestSourceGapsSplitFailedFromQuiet(t *testing.T) {
 // 窗内第一帖之后的新帖全被判成「X 日已出现」。
 func TestNormLink(t *testing.T) {
 	same := [][2]string{
-		{"HTTPS://WWW.Example.com/Post/", "https://example.com/post"},
+		{"HTTPS://WWW.Example.com/Post/", "https://example.com/Post"},
 		{"https://example.com/a?utm_source=rss&utm_medium=feed", "https://example.com/a"},
 		{"https://example.com/a?id=3&utm_campaign=x&fbclid=0123", "https://example.com/a?id=3"},
 		{"https://example.com/a?b=2&a=1", "https://example.com/a?a=1&b=2"},
@@ -68,6 +68,9 @@ func TestNormLink(t *testing.T) {
 	differ := [][2]string{
 		{"https://news.ycombinator.com/item?id=100", "https://news.ycombinator.com/item?id=200"},
 		{"https://www.youtube.com/watch?v=EXAMPLE1", "https://www.youtube.com/watch?v=EXAMPLE2"},
+		// 大小写敏感的 ID：整串小写的老实现会把它们合并（2026-12 修正）。
+		{"https://www.youtube.com/watch?v=AbC123", "https://www.youtube.com/watch?v=aBc123"},
+		{"https://example.com/Post", "https://example.com/post"},
 		{"https://example.com/?p=1", "https://example.com/?p=2"},
 	}
 	for _, c := range differ {

@@ -56,6 +56,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	skipFetch := fs.Bool("skip-fetch", false, "跳过采集，用已有数据")
 	skipSite := fs.Bool("skip-site", false, "只出报告，不建站不发布")
 	dry := fs.Bool("dry-publish", false, "发布阶段只打印要做什么")
+	force := fs.Bool("force", false, "调度器在跑时也允许手动跑（会与调度互踩，慎用）")
 	_ = fs.Parse(rest)
 
 	root, err := findRoot()
@@ -65,6 +66,15 @@ func cmdRun(ctx context.Context, args []string) error {
 	cfg, err := loadConfig(root)
 	if err != nil {
 		return err
+	}
+	// 调度器在跑时手动 run 同一任务不是「排查捷径」：两者清同一临时目录、
+	// 写同一份报告、重建同站点并向同一桶发布，互相覆盖且不报错。
+	// pipeline 还有按（日期，任务）的运行锁兜底，这里先给人话拒绝。
+	if !*force {
+		if pid, ok := readPID(root); ok && alive(pid) && pidIsOurs(pid) {
+			return fmt.Errorf("调度器正在运行（pid %d），手动 run 会与它互踩同一任务的数据与站点；"+
+				"先 newsdesk stop，或确认要冒这个险再加 --force", pid)
+		}
 	}
 	res, err := pipeline.Run(ctx, pipeline.Options{
 		Root: root, Home: home(), Cfg: cfg, Task: t, Date: *date, Engine: *eng,
@@ -259,7 +269,7 @@ func cmdStatus(ctx context.Context, args []string) error {
 	age := time.Since(time.Unix(h.HeartbeatEpoch, 0))
 	// 光看心跳新旧不够：刚停掉的调度器心跳还很新，会被报成运行中。
 	// 心跳文件是它留下的痕迹，不是它还活着的证明——要真的探一下进程。
-	alive := haveHealth && h.PID > 0 && syscall.Kill(h.PID, 0) == nil && age < 5*time.Minute
+	alive := haveHealth && h.PID > 0 && syscall.Kill(h.PID, 0) == nil && schedule.LooksLikeScheduler(h.PID) && age < 5*time.Minute
 
 	today := store.Today()
 	fmt.Printf("%s   %s\n", today, engine.PlanLine(cfg))

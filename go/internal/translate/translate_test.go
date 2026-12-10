@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,8 +22,18 @@ import (
 func TestShapeDetectsStructuralDamage(t *testing.T) {
 	zh := "# 标题\n\n| 名称 | 评分 |\n|---|---:|\n| 电影 | 8.1 |\n\n[链接](https://a.com)\n"
 	en := "# Title\n\n| Name | Rating |\n|---|---:|\n| Film | 8.1 |\n\n[link](https://a.com)\n"
-	if ShapeOf(zh) != ShapeOf(en) {
+	if !reflect.DeepEqual(ShapeOf(zh), ShapeOf(en)) {
 		t.Errorf("结构相同的译文不该被判为有差异: %+v vs %+v", ShapeOf(zh), ShapeOf(en))
+	}
+	// 列数变了（吞掉一列）行数不变——老指纹数不出，新指纹必须判坏。
+	oneCol := "| a |\n|---|\n| 1 |\n"
+	if !colsBroken(ShapeOf(zh), ShapeOf(oneCol)) {
+		t.Error("表格列数变化应被判坏")
+	}
+	// URL 换了内容：计数相同、地址不同，同样必须看得出。
+	diffURL := strings.Replace(en, "a.com", "b.com", 1)
+	if reflect.DeepEqual(ShapeOf(zh).URLs, ShapeOf(diffURL).URLs) {
+		t.Error("链接地址变化应被察觉")
 	}
 	dropped := "| a |\n|---|\n| 1 |\n"
 	orig := "| a |\n|---|\n| 1 |\n| 2 |\n"
