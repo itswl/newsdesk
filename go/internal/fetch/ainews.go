@@ -30,8 +30,12 @@ type Feed struct {
 // 每源上限：论文和社区帖天天都有，不限的话会把厂商公告、深度报道淹掉——
 // 实测不设限时社区源占七成、一手公告只有 2 条，日报不该是这个配比。
 //
-// arXiv 官方要求请求间隔 3 秒，Reddit 未公开阈值给 2 秒经验值。
-// 单独测能通、混在批量里就 429。
+// arXiv 官方要求请求间隔 3 秒。
+//
+// 这里曾有 r/LocalLLaMA（社区·开源模型，cap 10）：2026-11-18 起连续 32 天抓取失败，
+// Reddit 对未登录请求一律 404 拦截页 / 403 / 429，换 UA、换路径都无效（Mac 与服务器
+// 两台机器都失败，不是迁移引起的），2026-12-19 决定下线（issue #2）。要补同类源得走
+// Reddit OAuth 或换一个普通 HTTP 拿得到的社区源，那是另一次决定。
 var Feeds = []Feed{
 	{"OpenAI", "https://openai.com/news/rss.xml", "一手·厂商公告", 0, 0},
 	{"Google DeepMind", "https://deepmind.google/blog/rss.xml", "一手·厂商公告", 0, 0},
@@ -43,7 +47,6 @@ var Feeds = []Feed{
 	{"Hugging Face", "https://huggingface.co/blog/feed.xml", "一手·厂商公告", 0, 0},
 	{"MIT Tech Review", "https://www.technologyreview.com/topic/artificial-intelligence/feed", "二手·科技媒体", 0, 0},
 	{"Import AI", "https://importai.substack.com/feed", "二手·独立评论", 0, 0},
-	{"r/LocalLLaMA", "https://www.reddit.com/r/LocalLLaMA/.rss", "社区·开源模型", 10, 2 * time.Second},
 	{"arXiv cs.AI", "https://export.arxiv.org/api/query?search_query=cat:cs.AI" +
 		"&sortBy=submittedDate&sortOrder=descending&max_results=12", "一手·论文预印本", 12, 3 * time.Second},
 }
@@ -99,7 +102,7 @@ type AIOpts struct {
 	PerFeed int // 无 Cap 的源用这个上限
 }
 
-// AINews 抓 15 个源。
+// AINews 抓 14 个源。
 //
 // 所有联网都在这里——分析层跑在沙箱里，读不到凭据也出不了网。这是双引擎可互换
 // 的前提：没有联网能力的引擎会用 shell 去本地翻文件硬凑答案。
@@ -260,7 +263,7 @@ func anthropicNews(ctx context.Context, c *Client) ([]Item, error) {
 // <a> 里面。
 //
 // 解析出 0 条、或者一条都没有日期，都当失败上报，不能静默返回：0 条的话这个源会无声地
-// 消失，它混在 15 个源里没人会注意到少了一个；没有日期的条目 keepFresh 一律保留，页面上
+// 消失，它混在 14 个源里没人会注意到少了一个；没有日期的条目 keepFresh 一律保留，页面上
 // 二十几条旧闻就会天天被当成窗内新闻交给模型。
 func parseAnthropicNews(body string) ([]Item, error) {
 	out, partial := anthropicCards(body)

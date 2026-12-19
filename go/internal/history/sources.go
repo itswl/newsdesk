@@ -65,6 +65,17 @@ func ainews(st *store.Store, date, dd string) (map[string]any, error) {
 	// sources_with_gaps 里，模型写出「Anthropic 官方源 6/7 天采集失败」——
 	// 实际那周每天都抓成功了，Anthropic 只是只发了一篇。读者被告知一手信源失效，
 	// 而它只是安静。两个键都总是输出（可能为空对象），prompt 按空不空判断。
+	//
+	// 只看今天仍在名单里的源：下线一个源之后，它过去几天的失败记录不该再以
+	// 「近 7 天抓取失败过」在口径里挂一个星期（2026-12-19 下线 r/LocalLLaMA 时补）。
+	known := map[string]bool{}
+	for _, s := range cur.Sources {
+		if len(s) > 0 {
+			if n, ok := s[0].(string); ok {
+				known[n] = true
+			}
+		}
+	}
 	failed := map[string][]string{}
 	quiet := map[string][]string{}
 	for _, d := range daysBefore(st, "ainews", date, Window) {
@@ -75,6 +86,9 @@ func ainews(st *store.Store, date, dd string) (map[string]any, error) {
 				continue
 			}
 			name, _ := s[0].(string)
+			if !known[name] {
+				continue
+			}
 			status, _ := s[1].(string)
 			kept, _ := s[3].(float64)
 			switch {

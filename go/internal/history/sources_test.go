@@ -25,9 +25,10 @@ func TestSourceGapsSplitFailedFromQuiet(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	write("2026-09-20", `{"items":[],"sources":[["A","FAIL",0,0],["B","OK",12,0],["C","OK",10,3]]}`)
-	write("2026-09-21", `{"items":[],"sources":[["A","FAIL",0,0],["B","OK",12,0],["C","OK",10,0]]}`)
-	write("2026-09-22", `{"items":[],"sources":[]}`)
+	write("2026-09-20", `{"items":[],"sources":[["A","FAIL",0,0],["B","OK",12,0],["C","OK",10,3],["D","FAIL",0,0]]}`)
+	write("2026-09-21", `{"items":[],"sources":[["A","FAIL",0,0],["B","OK",12,0],["C","OK",10,0],["D","OK",5,0]]}`)
+	// 今天的名单里没有 D：已下线的源，过去几天的失败/安静记录都不该再被列出
+	write("2026-09-22", `{"items":[],"sources":[["A","FAIL",0,0],["B","OK",12,2],["C","OK",10,4]]}`)
 
 	out, err := ainews(st, "2026-09-22", filepath.Join(root, "data", "ainews", "2026-09-22"))
 	if err != nil {

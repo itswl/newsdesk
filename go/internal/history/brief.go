@@ -595,6 +595,6 @@ func AIPreface(in PrefaceInput, es []Entry) string {
 	if batch != "" {
 		fmt.Fprintf(&b, "；arXiv 每天一批，最新一批（%s）算今日", batch)
 	}
-	b.WriteString("。HN、Reddit 的分数只代表讨论热度，不代表已核实。")
+	b.WriteString("。HN 的分数只代表讨论热度，不代表已核实。")
 	return b.String()
 }
