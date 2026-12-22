@@ -243,7 +243,23 @@ Phoenix 的服务器，机器钟是当地时间（UTC-7），实际开跑在当�
 改判据三处一起改。手动 `newsdesk run` 完整跑通（含发布）也会写标记；`--skip-site` 与
 `--dry-publish` 不写——它们没真发布，写了调度器会跳过真跑那一档。
 
-**后台运行用 `schedule -d`，不要 `nohup ... &`。** 后者只解决「关终端不被杀」，
+**本机的调度器是 systemd 用户单元，不归 `schedule -d` 管。** 单元文件在
+`~/.config/systemd/user/newsdesk.service`（2026-12-13 起，仓库外）：`ExecStart` 是
+`bin/newsdesk schedule` 前台运行，`Restart=on-failure`，日志进 journald；`TZ`、`PATH`
+由单元的 `Environment=` 给，不从启动它的那个 shell 继承——后文 10-19 那次就是没有单元时
+出的事。在这台机器上：
+
+- 重启：`systemctl --user restart newsdesk.service`；看状态 `systemctl --user status
+  newsdesk.service`；看日志 `journalctl --user -u newsdesk.service -n 100`
+  （`logs/scheduler.log` 自 12-13 起不再更新）。重启前照旧先看 `newsdesk status`：
+  没有任务在跑、不在某一档的窗口里；重启后确认启动行打出新构建版本与时间表、
+  没有危险模式告警，`status` 心跳正常、不再提示重启，`health.json` 的版本是新构建。
+- 不要在这台机器上用 `newsdesk stop` / `schedule -d`：起来的进程不在单元里，
+  `Restart=on-failure` 管不到，下次开机单元再拉起一个，两个实例只靠单实例锁互斥。
+  `status` 发现二进制变了时提示的那句「newsdesk stop && newsdesk schedule -d」是给
+  没有单元的机器的。
+
+**没有单元的机器，后台运行用 `schedule -d`，不要 `nohup ... &`。** 后者只解决「关终端不被杀」，
 解决不了输出去哪（喷进终端或黑洞）和怎么停（只能 pgrep 猜 pid）。`-d` 用 `Setsid`
 脱离终端会话，日志进 `logs/scheduler.log`，`newsdesk stop` 发 SIGTERM 收尾。
 启动后会等一秒确认进程没有立刻退出——时间表不自洽、已有实例在跑、配置解析不了
