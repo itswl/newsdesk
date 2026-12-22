@@ -1,12 +1,21 @@
 package main
 
-import "testing"
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
 
-// status 的重启提示按调度器实际的托管方式给（#4）。
+// status 的重启提示、stop/run 的停止提示按调度器实际的托管方式给（#4、#6）。
 //
 // 由单元托管的机器上照「newsdesk stop && newsdesk schedule -d」做一遍，新进程会
-// 脱离单元监管，下次开机单元再拉起一个实例，两者只靠单实例锁互斥。所以判据是
-// 「进程在不在 newsdesk.service 里」，读不到就退回现文案。
+// 脱离单元监管，下次开机单元再拉起一个实例，两者只靠单实例锁互斥；照
+// 「newsdesk stop」做一遍，SIGTERM 是干净退出、Restart=on-failure 不拉起，流水线
+// 停到下次开机。所以判据是「进程在不在 newsdesk.service 里」，读不到就退回现文案。
 func TestUnitHosted(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -39,7 +48,14 @@ func TestUnitHosted(t *testing.T) {
 				want = "systemctl --user restart newsdesk.service"
 			}
 			if got := hintFor(unitHosted(c.cgroup)); got != want {
-				t.Fatalf("提示 = %q，期望 %q", got, want)
+				t.Fatalf("重启提示 = %q，期望 %q", got, want)
+			}
+			wantStop := "newsdesk stop"
+			if c.unit {
+				wantStop = "systemctl --user stop newsdesk.service"
+			}
+			if got := stopHintFor(unitHosted(c.cgroup)); got != wantStop {
+				t.Fatalf("停止提示 = %q，期望 %q", got, wantStop)
 			}
 		})
 	}
@@ -54,6 +70,131 @@ func TestRestartHintWhenProcUnreadable(t *testing.T) {
 		t.Fatal("不存在的 pid 不该判成单元托管")
 	}
 	if got, want := restartHint(dead), "newsdesk stop && newsdesk schedule -d"; got != want {
-		t.Fatalf("读不到 cgroup 时提示 = %q，期望 %q", got, want)
+		t.Fatalf("读不到 cgroup 时重启提示 = %q，期望 %q", got, want)
+	}
+	if got, want := stopHint(dead), "newsdesk stop"; got != want {
+		t.Fatalf("读不到 cgroup 时停止提示 = %q，期望 %q", got, want)
+	}
+}
+
+const (
+	unitCgroup    = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/newsdesk.service\n"
+	outsideCgroup = "0::/user.slice/user-1000.slice/user@1000.service/session.slice/session-12.scope\n"
+)
+
+// TestHelperProcess 是 stop 测试里那个「调度器」：什么都不做，等 stdin 关掉再退
+// （父进程没了它就跟着没，不会留孤儿）。只有设了环境变量才真的挂住，平时跑套件
+// 直接返回。
+func TestHelperProcess(t *testing.T) {
+	if os.Getenv("NEWSDESK_TEST_HELPER") != "1" {
+		return
+	}
+	_, _ = os.Stdin.Read(make([]byte, 1))
+	os.Exit(0)
+}
+
+// fakeScheduler 起一个活着的子进程当调度器，pid 写进临时仓库根的 pid 文件，
+// /proc 换成临时目录：cmdline 说是本机调度器、cgroup 按 cgroup 参数给。
+// stop 的每一步判断（活着、是本机调度器、在不在单元里）都从这里读，
+// 不需要真的有进程跑在 newsdesk.service 里。
+func fakeScheduler(t *testing.T, cgroup string) (*exec.Cmd, string) {
+	t.Helper()
+
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "prompts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "prompts", "ai-news.md"), []byte("# news\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "state"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NEWSDESK_ROOT", root)
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperProcess$")
+	cmd.Env = append(os.Environ(), "NEWSDESK_TEST_HELPER=1")
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stdin = r
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	// 子进程死了要有人收尸：不收的话它一直是僵尸，kill(pid, 0) 照样成功，
+	// stop 会以为它 10 秒都没退。顺便在测试结束时兜底清掉。
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	t.Cleanup(func() {
+		_ = w.Close()
+		_ = cmd.Process.Kill()
+		<-done
+	})
+	pid := cmd.Process.Pid
+	if err := os.WriteFile(pidPath(root), []byte(strconv.Itoa(pid)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	proc := t.TempDir()
+	dir := filepath.Join(proc, strconv.Itoa(pid))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cmdline"), []byte("/home/u/newsdesk/bin/newsdesk\x00schedule\x00"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cgroup"), []byte(cgroup), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	procRoot = proc
+	t.Cleanup(func() { procRoot = "/proc" })
+	return cmd, root
+}
+
+// 调度器由单元托管时 stop 不发信号、以非零退出码结束、指对命令（#6）。
+//
+// 三样缺一不可：发了信号，单元不会拉起，流水线停到下次开机；退出码是 0，
+// 「newsdesk stop && …」会接着往下跑；不指命令，人就自己去 kill。
+// 也不能顺手清 pid 文件——调度器还在跑，那是它活着的凭据。
+func TestStopRefusesUnitManagedScheduler(t *testing.T) {
+	cmd, root := fakeScheduler(t, unitCgroup)
+
+	err := cmdStop(context.Background(), nil)
+	if err == nil {
+		t.Fatal("单元托管的调度器上 stop 必须以错误结束（退出码非零）")
+	}
+	if !strings.Contains(err.Error(), "systemctl --user stop newsdesk.service") {
+		t.Fatalf("拒绝理由没指对命令：%v", err)
+	}
+	if !alive(cmd.Process.Pid) {
+		t.Fatal("stop 对单元托管的调度器发了信号")
+	}
+	if _, err := os.Stat(pidPath(root)); err != nil {
+		t.Fatalf("拒绝时动了 pid 文件：%v", err)
+	}
+
+	// run 的拒绝文案走同一判法：指一条走得通的路
+	err = cmdRun(context.Background(), []string{"ai"})
+	if err == nil || !strings.Contains(err.Error(), "先 systemctl --user stop newsdesk.service，") {
+		t.Fatalf("run 在单元托管的调度器运行时的提示 = %v，期望指 systemctl --user stop", err)
+	}
+	if !alive(cmd.Process.Pid) {
+		t.Fatal("run 的拒绝把进程杀了")
+	}
+}
+
+// 不在单元里的（schedule -d 起的）照旧发 SIGTERM、等它退出、退出码 0。
+// 与上一个测试是同一个夹具、只换 cgroup：拒绝确实只看托管方式，不是别的条件蒙对的。
+func TestStopSignalsDaemonOutsideUnit(t *testing.T) {
+	cmd, _ := fakeScheduler(t, outsideCgroup)
+	pid := cmd.Process.Pid
+
+	if err := cmdStop(context.Background(), nil); err != nil {
+		t.Fatalf("不在单元里的调度器 stop 应该成功：%v", err)
+	}
+	if alive(pid) {
+		t.Fatalf("stop 返回成功但 pid %d 还活着", pid)
 	}
 }

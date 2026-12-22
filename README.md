@@ -44,7 +44,7 @@ open site/index.html
 ```bash
 ./bin/newsdesk schedule -d      # 转入后台，日志进 logs/scheduler.log
 ./bin/newsdesk status           # 今天四档的状态，以及用的哪个引擎/模型
-./bin/newsdesk stop
+./bin/newsdesk stop             # 调度器由 systemd 用户单元托管的机器改用 systemctl --user stop newsdesk.service
 ```
 
 去掉 `-d` 就是前台跑。关键行为是**睡眠补跑**：判据不是「此刻是否等于预定时刻」，

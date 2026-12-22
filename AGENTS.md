@@ -254,10 +254,14 @@ Phoenix 的服务器，机器钟是当地时间（UTC-7），实际开跑在当�
   （`logs/scheduler.log` 自 12-13 起不再更新）。重启前照旧先看 `newsdesk status`：
   没有任务在跑、不在某一档的窗口里；重启后确认启动行打出新构建版本与时间表、
   没有危险模式告警，`status` 心跳正常、不再提示重启，`health.json` 的版本是新构建。
-- 不要在这台机器上用 `newsdesk stop` / `schedule -d`：起来的进程不在单元里，
-  `Restart=on-failure` 管不到，下次开机单元再拉起一个，两个实例只靠单实例锁互斥。
-  `status` 发现二进制变了时提示的那句「newsdesk stop && newsdesk schedule -d」是给
-  没有单元的机器的。
+- 不要在这台机器上用 `newsdesk stop` / `schedule -d`：`schedule -d` 起来的进程不在单元里，
+  `Restart=on-failure` 管不到，下次开机单元再拉起一个，两个实例只靠单实例锁互斥；
+  `newsdesk stop` 发的 SIGTERM 是干净退出，单元**不会**拉起，流水线停到下次开机、
+  26 小时后才由停更告警发现。所以 `stop` 在单元托管的机器上**拒绝发信号、非零退出**，
+  打印「调度器由 newsdesk.service 托管 … 要停用 systemctl --user stop newsdesk.service」
+  （#6）。停/起都走 systemctl，判法与 `status` 的提示同一处（`managedByUnit`，读
+  `/proc/<pid>/cgroup`）；程序打出来的「newsdesk stop && newsdesk schedule -d」「newsdesk stop」
+  只会出现在没有单元的机器上。
 
 **没有单元的机器，后台运行用 `schedule -d`，不要 `nohup ... &`。** 后者只解决「关终端不被杀」，
 解决不了输出去哪（喷进终端或黑洞）和怎么停（只能 pgrep 猜 pid）。`-d` 用 `Setsid`
