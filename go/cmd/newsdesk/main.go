@@ -21,7 +21,7 @@ const usage = `newsdesk —— 每日简报流水线
 
 日常：
   schedule [-d]       启动调度器（常驻，睡眠补跑）。-d 转入后台
-  stop                停掉后台调度器
+  stop                停掉后台调度器；由 systemd 用户单元托管的会拒绝并指 systemctl
   run <任务>           立刻跑一档完整流程（采集→模型→建站→发布）
   status              看今天四档的状态
 

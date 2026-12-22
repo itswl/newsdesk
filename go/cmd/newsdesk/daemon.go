@@ -50,7 +50,7 @@ func daemonize(root string) error {
 	if pid, ok := readPID(root); ok && pid == cmd.Process.Pid {
 		fmt.Printf("调度器已在后台启动，pid %d\n", pid)
 		fmt.Printf("  日志: %s\n", logPath)
-		fmt.Printf("  停止: newsdesk stop\n")
+		fmt.Printf("  停止: %s\n", stopHint(pid))
 		return nil
 	}
 	return fmt.Errorf("后台进程启动后立刻退出了，原因见 %s 末尾", logPath)
@@ -72,13 +72,17 @@ func readPID(root string) (int, bool) {
 
 func alive(pid int) bool { return syscall.Kill(pid, 0) == nil }
 
+// procRoot 是 /proc 的位置。测试把它指到临时目录：cmdline 与 cgroup 都从这里读，
+// 这样不用真的有进程跑在 newsdesk.service 里，也能逐条核对 stop 发信号前的判断。
+var procRoot = "/proc"
+
 // pidIsOurs pid 文件里的进程还是不是本机调度器。
 //
 // pid 文件残留、进程被强杀后 pid 被 OS 复用给无关程序时，没有这层核对
 // stop 会对一个毫不相干的进程发 SIGTERM。/proc 读不到（非 Linux）返回
 // true：退回旧行为，那台机器上 pid 文件和进程同属、误杀窗口小得多。
 func pidIsOurs(pid int) bool {
-	raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
+	raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "cmdline"))
 	if err != nil {
 		return true
 	}
@@ -105,6 +109,21 @@ func hintFor(unit bool) string {
 	return "newsdesk stop && newsdesk schedule -d"
 }
 
+// stopHint 按调度器**实际的托管方式**给停止命令，判法与 restartHint 同一处。
+//
+// 单元是 Restart=on-failure，而 stop 发的 SIGTERM 在 systemd 眼里是干净退出：
+// 发完信号单元停在 inactive、不会再拉起，流水线停到下次开机，唯一的兜底是
+// Worker 默认 26 小时后的停更告警。所以由单元托管时「停」要指 systemctl，
+// 三处会被人照做的地方（stop 的拒绝、run 的拒绝、daemonize 的「停止」行）都用它。
+func stopHint(pid int) string { return stopHintFor(managedByUnit(pid)) }
+
+func stopHintFor(unit bool) string {
+	if unit {
+		return "systemctl --user stop " + unitName
+	}
+	return "newsdesk stop"
+}
+
 // managedByUnit 调度器进程是不是跑在 newsdesk.service 单元里。
 //
 // 读 /proc/<pid>/cgroup：用户单元的 cgroup 形如
@@ -113,7 +132,7 @@ func hintFor(unit bool) string {
 // 仍得读 /proc/<pid>/environ，不如直接读 cgroup。读不到（非 Linux、进程刚退出）
 // 返回 false 退回现文案，与 pidIsOurs 的约定一致。
 func managedByUnit(pid int) bool {
-	raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cgroup"))
+	raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "cgroup"))
 	if err != nil {
 		return false
 	}
@@ -145,6 +164,11 @@ func unitHosted(cgroup string) bool {
 // 发 SIGTERM 而不是 SIGKILL：调度器要把手上的任务收干净、删掉 pid 文件。
 // 正在跑模型的话那个子进程会跟着被杀，但**不会**记成任务失败——
 // 重启后按「今天还没跑」正常补跑。
+//
+// 调度器由 systemd 用户单元托管时**不发信号**（#6）：SIGTERM 是干净退出，
+// Restart=on-failure 不会拉起它，单元停在 inactive 直到下次开机——当天四档全缺，
+// 26 小时后才由停更告警发现。拒绝要以非零退出码结束：调度器还在跑，
+// 「newsdesk stop && …」这类脚本不能误以为已经停了。
 func cmdStop(ctx context.Context, args []string) error {
 	root, err := findRoot()
 	if err != nil {
@@ -162,6 +186,11 @@ func cmdStop(ctx context.Context, args []string) error {
 	if !pidIsOurs(pid) {
 		fmt.Printf("pid %d 还活着，但不是 newsdesk 调度器（pid 已被复用），不发信号，清掉残留的 pid 文件\n", pid)
 		return os.Remove(pidPath(root))
+	}
+	if managedByUnit(pid) {
+		return fmt.Errorf("调度器由 %s 托管（pid %d），不发信号：SIGTERM 是干净退出，"+
+			"Restart=on-failure 不会拉起，流水线会停到下次开机；要停用 %s",
+			unitName, pid, stopHintFor(true))
 	}
 	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
 		return fmt.Errorf("发送停止信号给 pid %d: %w", pid, err)

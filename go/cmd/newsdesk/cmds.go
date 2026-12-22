@@ -70,10 +70,11 @@ func cmdRun(ctx context.Context, args []string) error {
 	// 调度器在跑时手动 run 同一任务不是「排查捷径」：两者清同一临时目录、
 	// 写同一份报告、重建同站点并向同一桶发布，互相覆盖且不报错。
 	// pipeline 还有按（日期，任务）的运行锁兜底，这里先给人话拒绝。
+	// 停法跟着托管方式走：单元托管的机器上 newsdesk stop 会拒绝，指过去才是一条走得通的路。
 	if !*force {
 		if pid, ok := readPID(root); ok && alive(pid) && pidIsOurs(pid) {
 			return fmt.Errorf("调度器正在运行（pid %d），手动 run 会与它互踩同一任务的数据与站点；"+
-				"先 newsdesk stop，或确认要冒这个险再加 --force", pid)
+				"先 %s，或确认要冒这个险再加 --force", pid, stopHint(pid))
 		}
 	}
 	res, err := pipeline.Run(ctx, pipeline.Options{
