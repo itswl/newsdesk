@@ -391,8 +391,8 @@ func cmdStatus(ctx context.Context, args []string) error {
 		// 重新编译之后不重启，调度器会一直跑旧代码，各处日志照常显示「完成」——
 		// 合并到上线之间最容易漏的一步。旧调度器不报版本（空），那就无从比起
 		if h.Version != "" && version != "dev" && h.Version != version {
-			fmt.Printf("  ⚠ 调度器跑的是 %s，磁盘上的二进制是 %s：重启才生效"+
-				"（newsdesk stop && newsdesk schedule -d）\n", h.Version, version)
+			fmt.Printf("  ⚠ 调度器跑的是 %s，磁盘上的二进制是 %s：重启才生效（%s）\n",
+				h.Version, version, restartHint(h.PID))
 		}
 	default:
 		fmt.Printf("调度器：已停止（pid %d，心跳 %s 前）\n", h.PID, age.Round(time.Second))

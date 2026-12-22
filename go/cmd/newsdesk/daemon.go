@@ -86,6 +86,60 @@ func pidIsOurs(pid int) bool {
 	return strings.Contains(cmd, "newsdesk") && strings.Contains(cmd, "schedule")
 }
 
+// unitName 是托管调度器的 systemd 用户单元（~/.config/systemd/user/）。
+const unitName = "newsdesk.service"
+
+// restartHint 按调度器**实际的托管方式**给重启命令。
+//
+// 调度器由单元托管时（Restart=on-failure、日志进 journald），照
+// 「newsdesk stop && newsdesk schedule -d」做一遍，新进程就脱离了单元监管：
+// 单元的 Restart 管不到它，下次开机单元再拉起一个实例，两者只靠单实例锁互斥。
+// status 的提示是每次都会被看到的那一句，所以按进程在不在单元里选文案，
+// 而不是按机器上有没有单元文件——后者要猜，前者是事实。
+func restartHint(pid int) string { return hintFor(managedByUnit(pid)) }
+
+func hintFor(unit bool) string {
+	if unit {
+		return "systemctl --user restart " + unitName
+	}
+	return "newsdesk stop && newsdesk schedule -d"
+}
+
+// managedByUnit 调度器进程是不是跑在 newsdesk.service 单元里。
+//
+// 读 /proc/<pid>/cgroup：用户单元的 cgroup 形如
+// /user.slice/user-1000.slice/user@1000.service/app.slice/newsdesk.service。
+// 不用 INVOCATION_ID 判——status 是另一个进程，拿不到调度器的环境，
+// 仍得读 /proc/<pid>/environ，不如直接读 cgroup。读不到（非 Linux、进程刚退出）
+// 返回 false 退回现文案，与 pidIsOurs 的约定一致。
+func managedByUnit(pid int) bool {
+	raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cgroup"))
+	if err != nil {
+		return false
+	}
+	return unitHosted(string(raw))
+}
+
+// unitHosted 从 /proc/<pid>/cgroup 的内容判断进程在不在单元里。
+//
+// 每行一个层级。v2 是「0::<路径>」，v1 是「<层级>:<控制器>:<路径>」，所以取
+// 最后一个冒号之后的部分再比。只认路径以 /newsdesk.service 结尾：contains 的话
+// 单元里跑着别的 newsdesk 进程、或路径里碰巧带这个词都会误判，而误判的后果
+// 是提示一条脱离监管的命令。
+func unitHosted(cgroup string) bool {
+	for _, line := range strings.Split(cgroup, "\n") {
+		i := strings.LastIndex(line, ":")
+		if i < 0 {
+			continue
+		}
+		p := strings.TrimSpace(line[i+1:])
+		if strings.HasSuffix(p, "/"+unitName) {
+			return true
+		}
+	}
+	return false
+}
+
 // cmdStop 停掉后台调度器。
 //
 // 发 SIGTERM 而不是 SIGKILL：调度器要把手上的任务收干净、删掉 pid 文件。
